@@ -1,5 +1,6 @@
 //! Getting audio out of microphones.
 
+pub mod clock;
 pub mod ring;
 
 use std::any::Any;
