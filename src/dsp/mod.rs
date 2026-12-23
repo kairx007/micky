@@ -4,6 +4,7 @@
 //! whatever the input: samples that are not finite count as silence.
 
 pub mod biquad;
+pub mod spectrum;
 
 pub const DB_FLOOR: f32 = -120.0;
 
