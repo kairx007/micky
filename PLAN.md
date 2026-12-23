@@ -50,6 +50,7 @@
 - Saved history of past tests
 
 **Phase 6: Release** (`phases/phase-6-release.md`)
+- Caution when the suggested mic has a noise gate
 - Unplugged-mic and Bluetooth handling
 - `--json` output and `micky record`
 - README, licence, install steps and v0.1.0 tag
@@ -57,7 +58,7 @@
 Each phase file stands alone: goal, what it depends on, its issues, files touched, how to test it, and when it counts as done.
 
 ## GitHub and commits
-- Create `kairx007/micky` as a **private** repo, then 6 milestones and the 22 issues above, each with a done checklist.
+- Create `kairx007/micky` as a **private** repo, then 6 milestones and the issues above, each with a done checklist. #39, found in review, joined phase 6.
 - One branch per issue, small commits, and one pull request that closes the issue. The first commit holds this plan and `phases/`.
 - The coordinator merges each pull request once its checks pass.
 - Voice recordings stay in `~/Library/Application Support/micky/` and are never committed.

@@ -90,6 +90,10 @@ pub fn suggest(mics: &[(MicInfo, MicMetrics)]) -> Suggestion {
         }
         [first, second, ..] => (first, false, win_reason(first, second)),
     };
+    if pick.is_gated() {
+        reason += " Caution: it has a noise gate, which hides its background noise while nobody \
+                   speaks, so compare by ear.";
+    }
     if pick.metrics.clip_events > 0 {
         reason += " Caution: it clipped, so turn its input level down.";
     }
@@ -107,6 +111,11 @@ impl Candidate<'_> {
     // Every candidate has a score, and only mics with speech get one.
     fn snr(&self) -> f32 {
         self.metrics.snr_db.unwrap_or(0.0)
+    }
+
+    /// Its speech-to-noise is then no proof of a quiet background.
+    fn is_gated(&self) -> bool {
+        self.metrics.has_noise_gate()
     }
 
     fn speech(&self) -> f32 {
@@ -133,17 +142,27 @@ fn why_none(mics: &[(MicInfo, MicMetrics)]) -> String {
 fn close_reason(pick: &Candidate, other: &Candidate) -> String {
     let (a, b) = (&pick.mic.name, &other.mic.name);
     let (x, y) = (tenths(pick.snr()), tenths(other.snr()));
-    if x > y {
+    let points = format!(
+        "{} against {} points",
+        tenths(pick.score.total),
+        tenths(other.score.total)
+    );
+    if x > y && pick.is_gated() {
+        format!(
+            "Close call: {a} and {b} score almost the same ({points}). {a} has the higher \
+             speech-to-noise reading ({x} dB against {y} dB)."
+        )
+    } else if x > y {
         format!(
             "Close call: {a} and {b} score almost the same, but {a} has less background noise \
              relative to your voice ({x} dB against {y} dB)."
         )
+    } else if pick.is_gated() || other.is_gated() {
+        format!("Close call: {a} and {b} score almost the same ({points}).")
     } else {
         format!(
-            "Close call: {a} and {b} score almost the same ({} against {} points), with equal \
-             background noise relative to your voice.",
-            tenths(pick.score.total),
-            tenths(other.score.total)
+            "Close call: {a} and {b} score almost the same ({points}), with equal background \
+             noise relative to your voice."
         )
     }
 }
@@ -171,6 +190,12 @@ fn win_reason(pick: &Candidate, other: &Candidate) -> String {
 
 fn snr_reason(pick: &Candidate, other: &Candidate) -> String {
     let (x, y) = (tenths(pick.snr()), tenths(other.snr()));
+    if pick.is_gated() {
+        return format!(
+            "a higher speech-to-noise reading than {} ({x} dB against {y} dB)",
+            other.mic.name
+        );
+    }
     format!(
         "{} dB less background noise relative to your voice than {} ({x} dB against {y} dB)",
         tenths(x - y),
@@ -505,6 +530,68 @@ mod tests {
             worse(&|m| m.hum = hum(-45.0)),
             "A: less mains hum than B (none against 25 dB below your voice)."
         );
+    }
+
+    const GATE_CAUTION: &str = " Caution: it has a noise gate, which hides its background noise \
+                                while nobody speaks, so compare by ear.";
+
+    fn gated(db: f32) -> MicMetrics {
+        MicMetrics {
+            zero_pct: 55.0,
+            ..snr(db)
+        }
+    }
+
+    #[test]
+    fn a_gated_winner_is_not_called_quieter() {
+        for loser in [snr(24.0), gated(24.0)] {
+            let s = suggest_from(&[loser, gated(74.0)]);
+            assert_eq!((s.pick, s.close_call), (picked("B"), false));
+            let why = "B: a higher speech-to-noise reading than A (74 dB against 24 dB).";
+            assert_eq!(s.reason, format!("{why}{GATE_CAUTION}"));
+        }
+        // A win by something the gate does not touch is told as usual.
+        let mut narrow = gated(40.0);
+        narrow.high_hz = Some(6300.0);
+        let s = suggest_from(&[gated(40.0), narrow]);
+        assert!(
+            s.reason.starts_with("A: hears more of the top"),
+            "{}",
+            s.reason
+        );
+        assert!(s.reason.ends_with(GATE_CAUTION));
+
+        let s = suggest_from(&[gated(40.0)]);
+        let why = "A was the only mic with usable speech.";
+        assert_eq!(s.reason, format!("{why}{GATE_CAUTION}"));
+    }
+
+    #[test]
+    fn a_close_call_with_gates_claims_nothing_about_noise() {
+        for other in [snr(30.0), gated(30.0)] {
+            let s = suggest_from(&[other, gated(31.0)]);
+            assert_eq!((s.pick, s.close_call), (picked("B"), true));
+            let why = "Close call: B and A score almost the same (88 against 86.7 points). B has \
+                       the higher speech-to-noise reading (31 dB against 30 dB).";
+            assert_eq!(s.reason, format!("{why}{GATE_CAUTION}"));
+        }
+        // Equal readings are no proof of equal noise if either is hidden.
+        let points = "Close call: A and B score almost the same (86.7 against 86.7 points).";
+        let s = suggest_from(&[snr(30.0), gated(30.0)]);
+        assert_eq!((s.pick, s.reason.as_str()), (picked("A"), points));
+        let s = suggest_from(&[gated(30.0), gated(30.0)]);
+        assert_eq!(s.reason, format!("{points}{GATE_CAUTION}"));
+    }
+
+    #[test]
+    fn a_gated_runner_up_changes_nothing() {
+        // Its real noise can only be higher, so the winner's lead is at least this large.
+        for (a, b) in [(32.0, 24.0), (31.0, 30.0)] {
+            let s = suggest_from(&[snr(a), gated(b)]);
+            assert_eq!(s, suggest_from(&[snr(a), snr(b)]));
+            assert!(s.reason.contains("less background noise"), "{}", s.reason);
+        }
+        assert_eq!(score(&gated(24.0)), score(&snr(24.0)));
     }
 
     #[test]
