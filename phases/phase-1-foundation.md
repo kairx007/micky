@@ -93,7 +93,7 @@ Create the crate, the types above, error and path helpers, test signals and the 
 
 `paths::data_dir()` is `$MICKY_DATA_DIR` if set, otherwise `~/Library/Application Support/micky`. `synth.rs` provides `sine(freq, rms_db, rate, secs)`, `white_noise(rms_db, rate, secs, seed)` (own xorshift, no `rand`), `silence`, `mix`, `speech_like(rms_db, rate, secs, seed)`: noise shaped to 100 Hz to 8 kHz, bursts of 300 ms on and 150 ms off, `rms_db` measured over the bursts.
 
-CI (`.github/workflows/ci.yml`): on pull requests and pushes to `main`, `macos-latest`, stable toolchain with rustfmt and clippy, cargo cache, then `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`.
+CI (`.github/workflows/ci.yml`): on `pull_request` and `workflow_dispatch` only, not on pushes to `main`, because macOS minutes cost 10x on a private repo. A newer run cancels the older one for the same branch (`concurrency` with `cancel-in-progress`), and the job has a 15-minute timeout. `macos-latest`, stable toolchain with rustfmt and clippy, cargo cache, then `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`.
 
 Files: `Cargo.toml`, `Cargo.lock`, `src/{main,lib,cli,types,error,paths,synth}.rs`, `.github/workflows/ci.yml`
 
