@@ -105,9 +105,10 @@ Files: `Cargo.toml`, `Cargo.lock`, `src/{main,lib,cli,types,error,paths,synth}.r
 ## Issue: `micky list` with device types
 ```rust
 pub trait AudioBackend: Send {
-    fn list(&self) -> Result<Vec<MicInfo>>;                    // includes virtual mics
+    fn list(&self) -> Result<DeviceList>;                      // includes virtual mics
     fn open(&self, mic: &MicInfo) -> Result<MicCapture>;       // running when returned; added with MicCapture in the next issue
 }
+pub struct DeviceList { pub mics: Vec<MicInfo>, pub skipped: Vec<String> }  // skipped: one message per device left out
 pub struct CpalBackend;
 pub fn visible(mics: &[MicInfo], show_virtual: bool) -> Vec<MicInfo>;
 pub fn find_mic(mics: &[MicInfo], query: &str) -> Result<MicInfo>; // exact id, else name substring, ignoring case; an ambiguous result lists names with ids
@@ -115,7 +116,7 @@ pub(crate) fn transport_for_uid(uid: &str) -> Transport;       // transport.rs
 ```
 `transport_for_uid`: read `kAudioHardwarePropertyTranslateUIDToDevice` on `kAudioObjectSystemObject` with a `CFString` pointer as qualifier, then `kAudioDevicePropertyTransportType` (`u32`) in global scope, and map the `kAudioDeviceTransportType*` constants (Bluetooth and BluetoothLE to `Bluetooth`; the ContinuityCapture ones to `Continuity`). Any failure gives `Unknown`. Keep the constant mapping in a pure function.
 
-One device failing to describe itself is skipped with a warning on stderr. Sort: default first, then real mics by name, then virtual. Output columns: default marker, name, type, rate, channels. `--all` shows virtual mics; otherwise a footer gives the number hidden.
+One device failing to describe itself is skipped. `list` returns the warning in `skipped` and never prints it, because stderr would write over the full-screen app; `micky list` prints it on stderr. Sort: default first, then real mics by name, then virtual. Output columns: default marker, name, type, rate, channels. `--all` shows virtual mics; otherwise a footer gives the number hidden.
 
 Files: `src/devices/{mod,transport}.rs`, `src/cli.rs`
 
@@ -159,6 +160,8 @@ Files: `src/capture/{mod,ring}.rs`, `src/devices/mod.rs`, `src/permission.rs`, `
 - [ ] `diagnose_zeros` has a test for every branch
 - [ ] 5 s from the MacBook mic and from the USB mic each give 5 s ± 0.1 s of non-zero audio with 0 dropped
 - [ ] Run in Terminal and in herdr, once allowed and once denied; the PR records what each reports, and denial exits 3 with the message
+
+Measured: in herdr 0.9.5 inside kitty, the first capture reported `NotDetermined`, micky waited, the status became `Authorized` and audio followed. Denied, and Terminal, are still to be checked by the user.
 
 ## Issue: Capture from several mics at once, saved as WAV
 ```rust
