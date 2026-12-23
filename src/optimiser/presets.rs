@@ -172,6 +172,7 @@ mod tests {
             noise_spectrum: spectrum(48_000, |_| -70.0),
             all_zero: false,
             dropped_frames: 0,
+            zero_pct: 0.0,
         }
     }
 

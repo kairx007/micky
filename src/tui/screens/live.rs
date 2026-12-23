@@ -111,7 +111,7 @@ fn trouble(reading: &LiveReading) -> Option<&'static str> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::devices::tests::mic;
     use crate::dsp::spectrum::centers;
@@ -120,7 +120,7 @@ mod tests {
     use crate::tui::tests::render;
     use crate::types::{LevelReading, Spectrum, Transport, ZeroCause};
 
-    fn reading(name: &str, rate: u32) -> LiveReading {
+    pub(crate) fn reading(name: &str, rate: u32) -> LiveReading {
         let centers_hz = centers(rate);
         LiveReading {
             mic: crate::types::MicInfo {

@@ -163,6 +163,22 @@ pub struct MicMetrics {
     pub noise_spectrum: Spectrum,
     pub all_zero: bool,
     pub dropped_frames: u64,
+    /// Share of the silence, in percent, that is exactly zero. Real background noise never is.
+    #[serde(default)]
+    pub zero_pct: f32,
+}
+
+impl MicMetrics {
+    /// A 16-bit mic without a gate reaches this only with noise below about -84 dBFS, which no
+    /// ordinary mic manages. A gate that flickers between zero and the smallest step gave 23 to
+    /// 53% in each second.
+    const GATE_PCT: f32 = 20.0;
+
+    /// Whether the mic seems to switch itself off when nobody speaks. Its noise then reads lower,
+    /// and its speech-to-noise higher, than what is heard along with a voice.
+    pub fn has_noise_gate(&self) -> bool {
+        !self.all_zero && self.zero_pct >= Self::GATE_PCT
+    }
 }
 
 /// Points earned per part; `total` is 0..=100.
@@ -193,6 +209,25 @@ pub enum Preset {
     ClearVoice,
     /// Strong clean-up
     NoisyRoom,
+}
+
+impl Preset {
+    pub const ALL: [Preset; 3] = [Preset::Natural, Preset::ClearVoice, Preset::NoisyRoom];
+
+    /// For people to read.
+    pub fn label(self) -> &'static str {
+        match self {
+            Preset::Natural => "Natural",
+            Preset::ClearVoice => "Clear Voice",
+            Preset::NoisyRoom => "Noisy Room",
+        }
+    }
+
+    /// The one after this, starting again after the last.
+    pub fn next(self) -> Self {
+        let at = Self::ALL.iter().position(|p| *p == self).unwrap_or(0);
+        Self::ALL[(at + 1) % Self::ALL.len()]
+    }
 }
 
 /// Optimiser settings fitted to one mic.
@@ -288,6 +323,7 @@ mod tests {
                 noise_spectrum: spectrum(-30.1),
                 all_zero: false,
                 dropped_frames: u64::MAX,
+                zero_pct: 12.5,
             },
             score: Some(MicScore {
                 total: 87.6,

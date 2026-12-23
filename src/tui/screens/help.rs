@@ -1,4 +1,4 @@
-//! The help overlay: every key in `KEYS`, by screen.
+//! The help overlay: the keys in `KEYS` that work now. All of them would not fit a small window.
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Rect};
@@ -8,8 +8,8 @@ use ratatui::widgets::{Block, Clear, Paragraph};
 use crate::tui::app::{KEYS, Screen};
 use crate::tui::theme;
 
-pub fn draw(frame: &mut Frame, area: Rect) {
-    let lines = lines();
+pub fn draw(screen: Screen, frame: &mut Frame, area: Rect) {
+    let lines = lines(screen);
     let widest = lines.iter().map(Line::width).max().unwrap_or(0);
     let area = area.centered(
         Constraint::Length(widest as u16 + 4),
@@ -23,10 +23,9 @@ pub fn draw(frame: &mut Frame, area: Rect) {
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
-fn lines() -> Vec<Line<'static>> {
+fn lines(current: Screen) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
-    let places = [None].into_iter().chain(Screen::ALL.map(Some));
-    for place in places {
+    for place in [None, Some(current)] {
         let mut keys = KEYS
             .iter()
             .filter(|(screen, ..)| *screen == place)
@@ -51,22 +50,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn help_lists_exactly_the_keys_in_the_table() {
-        let headings: Vec<&str> = ["Everywhere"]
-            .into_iter()
-            .chain(Screen::ALL.map(Screen::name))
-            .collect();
-        let text: Vec<String> = lines().iter().map(Line::to_string).collect();
-        let mut shown: Vec<&str> = text
-            .iter()
-            .filter(|line| !headings.contains(&line.as_str()))
-            .map(|line| line.trim())
-            .collect();
-        for (_, key, what) in KEYS {
-            let row = format!("{key:<9}{what}");
-            let at = shown.iter().position(|line| *line == row);
-            shown.remove(at.unwrap_or_else(|| panic!("{row} is not in {text:?}")));
+    fn help_lists_exactly_the_keys_that_work_on_each_screen() {
+        for screen in Screen::ALL {
+            let keys = KEYS
+                .iter()
+                .filter(|(place, ..)| place.is_none_or(|s| s == screen));
+            let want: Vec<String> = keys
+                .map(|(_, key, what)| format!("  {key:<9}{what}"))
+                .collect();
+            let shown = lines(screen)
+                .iter()
+                .map(Line::to_string)
+                .collect::<Vec<_>>();
+            let shown: Vec<&String> = shown.iter().filter(|l| l.starts_with(' ')).collect();
+            assert_eq!(shown, want.iter().collect::<Vec<_>>());
         }
-        assert!(shown.is_empty(), "{shown:?}");
     }
 }

@@ -54,7 +54,13 @@ pub fn analyse_mic(silence: &[f32], speech: &[f32], rate: u32, dropped_frames: u
         noise_spectrum,
         all_zero: false,
         dropped_frames,
+        zero_pct: zero_pct(silence),
     }
+}
+
+fn zero_pct(x: &[f32]) -> f32 {
+    let zeros = x.iter().filter(|s| **s == 0.0).count();
+    (zeros as f64 / x.len().max(1) as f64 * 100.0) as f32
 }
 
 fn all_zero_metrics(rate: u32, dropped_frames: u64) -> MicMetrics {
@@ -81,6 +87,7 @@ fn all_zero_metrics(rate: u32, dropped_frames: u64) -> MicMetrics {
         noise_spectrum: floor,
         all_zero: true,
         dropped_frames,
+        zero_pct: 100.0,
     }
 }
 
@@ -145,6 +152,30 @@ mod tests {
             assert!(m.low_hz.unwrap() <= 200.0);
             assert!(m.high_hz.unwrap() >= 6300.0);
         }
+    }
+
+    #[test]
+    fn a_noise_gate_shows_as_exact_zeros() {
+        let [silence, speech] = room(48_000);
+        let gate = |x: &[f32]| analyse_mic(x, &speech, 48_000, 0);
+        assert_eq!(gate(&silence).zero_pct, 0.0);
+        // Half the time shut, in the way the gate of a real mic flickers.
+        let flicker = silence.iter().enumerate();
+        let flicker: Vec<f32> = flicker
+            .map(|(i, s)| if i % 500 < 250 { 0.0 } else { *s })
+            .collect();
+        let m = gate(&flicker);
+        assert!((m.zero_pct - 50.0).abs() < 0.5 && m.has_noise_gate());
+
+        // The quietest 16-bit mics have some zeros without any gate.
+        let step = 1.0 / 32_768.0;
+        let sixteen_bit = |db| {
+            let x = white_noise(db, 48_000, 5.0, 1);
+            x.iter()
+                .map(|s| (s / step).round() * step)
+                .collect::<Vec<_>>()
+        };
+        assert!(!gate(&sixteen_bit(-80.0)).has_noise_gate());
     }
 
     #[test]

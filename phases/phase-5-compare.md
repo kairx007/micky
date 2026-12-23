@@ -21,7 +21,7 @@ src/tui/screens/{test,compare,listen,history}.rs
 ```
 
 ### Session on disk
-`<data_dir>/sessions/<id>/`, with `id` from `jiff::Zoned::now().strftime("%Y%m%d-%H%M%S")` and `-2` added if it exists. It holds `session.json` (a `SessionRecord`, `schema: 1`), `<slug>.wav` originals, `<slug>.optimised.wav`, and `aligned/` for playback. Create session directories with mode 0700: these are voice recordings.
+`<data_dir>/sessions/<id>/`, with `id` from `jiff::ZonedDateTime::now().strftime("%Y%m%d-%H%M%S")` and `-2` added if it exists. It holds `session.json` (a `SessionRecord`, `schema: 1`), `<slug>.wav` originals, `<slug>.optimised.wav`, and `aligned/` for playback. Create session directories with mode 0700: these are voice recordings.
 
 ### Engine additions
 ```rust
@@ -32,7 +32,7 @@ src/tui/screens/{test,compare,listen,history}.rs
 ## Issue: Guided test
 ```rust
 pub enum TestStep { Countdown, Silence, GetReady, Speech, Analysing }
-pub struct TestProgress { pub step: TestStep, pub remaining_secs: f32, pub live: Vec<LiveReading> }
+pub struct TestProgress { pub step: TestStep, pub remaining_secs: f32, pub step_secs: f32, pub live: Vec<LiveReading> }
 pub struct TestPlan { pub countdown: f32, pub silence: f32, pub ready: f32, pub speech: f32 } // Default 3, 5, 1.5, 10
 pub struct TestCuts { pub silence: Range<usize>, pub speech: Range<usize> }   // sample ranges of one mic
 pub fn build_session(recs: Vec<Recording>, cuts: &[TestCuts], preset: Preset,
@@ -40,7 +40,7 @@ pub fn build_session(recs: Vec<Recording>, cuts: &[TestCuts], preset: Preset,
 ```
 All mics open during Countdown, which also lets them settle, and record as one continuous take until Speech ends. At each step change, note every track's `MultiRecorder::frames()`; those counts are the `TestCuts`. They are accurate to about one poll (20 ms), which the 0.5 s edges trimmed by `analyse_mic` and the pause before Speech cover.
 
-Step timing comes from the frames of the first running mic divided by its rate, not from a clock, so `FakeBackend::pump` drives tests exactly. If that mic is lost, use the next. If no mic delivers a frame for 3 s of polling, end with `TestFailed`.
+Step timing comes from the frames of the running mic that is furthest along, divided by its rate, not from a clock, so `FakeBackend::pump` drives tests exactly and a lost or stuck mic holds up nothing. If no mic delivers a frame for 3 s of polling, end with `TestFailed`.
 
 `build_session`, per mic: `analyse_mic` on the raw cuts, `score`, `tune`, write the original, then `optimise` with that tuning and write the result (on the raw recording for now; the listen-back issue switches it to the aligned one). So here the optimised file is made after the recording, because its tuning depends on the result. Then `suggest` over all mics. A lost mic is kept in the results with its state but gets no score. For an all-zero mic, set `zero_cause`; if every mic is all-zero because of permission, report the permission message as `TestFailed` and save nothing. Run it on a separate thread, one worker per mic, so the screen shows "Analysing".
 
@@ -48,7 +48,11 @@ The screen shows the step, a large countdown, a progress bar, one small meter pe
 
 > "The quick brown fox jumps over the lazy dog, while six big jet planes zoom past the quiet village. She sells fresh fish by the shore, and thirty-three thieves thought they thrilled the throne."
 
-It holds plosives, sibilants and a full range of vowels. If it ends early, "keep talking" appears. `Enter` starts, `Esc` cancels and deletes the partial session, `p` changes the preset before starting. It uses the mics selected on Devices. Remind the user to put the mics at equal distance.
+It holds plosives, sibilants and a full range of vowels. If it ends early, "keep talking" appears. `Enter` starts, `Esc` cancels and deletes the partial session, `p` changes the preset before starting. It uses the mics selected on Devices. Remind the user to put the mics at equal distance. Number keys do not leave a running test, and the help shows only the keys that work on the current screen, because all of them no longer fit a small window.
+
+`Test` events take the place of `Live` during a test. `CancelTest` is answered with `Stopped`, like `Stop`; `TestFailed` is the only answer when no mic opens. `EngineCore::with(data_dir, plan)` lets tests save elsewhere and run a shorter plan. `history::new_session` and `save` are part of this issue.
+
+**Noise gates.** Some mics switch themselves off when nobody speaks, which hides their background noise. The USB mic here gave 55% exact zeros in the silence of a real test, `noise_db` of -99 dB, and in another recording 74 dB speech-to-noise against 26 dB for the MacBook mic beside it. That earns the full 40 SNR points; in a test with synthetic audio the same mic without a gate got under 34. The score formula stays as it is, because the hidden noise cannot be measured. `MicMetrics::zero_pct` holds the share of exact zeros in the silence, and `has_noise_gate()` is true from 20%: the gate flickers between zero and the smallest step, so whole seconds held as little as 23%, while a 16-bit mic without a gate would need noise below about -84 dBFS to get there.
 
 Files: `src/guided.rs`, `src/engine.rs`, `src/tui/screens/test.rs`, `src/tui/app.rs`
 
@@ -63,7 +67,7 @@ Opens when a test finishes, or from History. The top line gives the pick and its
 
 score, noise, speech level, speech-to-noise, clipping, hum, voice range heard, notes
 
-The best value in each row is bold and marked `*`; a problem value is red and marked `!` (clipping above 0, hum present, SNR under 15 dB, dropped audio). Missing values show `–`. Notes hold "unplugged", the zero-cause text or "no speech heard". Under the table, the speech spectra are overlaid in a `Chart` with one colour and marker per mic, on a log frequency axis, each shifted to the same mean level so the shape is compared, not the volume.
+The best value in each row is bold and marked `*`; a problem value is red and marked `!` (clipping above 0, hum present, SNR under 15 dB, dropped audio). Missing values show `–`. Notes hold "unplugged", the zero-cause text, "no speech heard" or, for `has_noise_gate()`, "noise gate: background noise may read too low". The noise and speech-to-noise of a mic with a gate are never marked as best. Under the table, the speech spectra are overlaid in a `Chart` with one colour and marker per mic, on a log frequency axis, each shifted to the same mean level so the shape is compared, not the volume.
 
 `←` `→` move between mics, `Enter` opens Listen on the chosen mic, `t` runs the test again.
 
