@@ -5,11 +5,13 @@ pub mod capture;
 pub mod cli;
 pub mod devices;
 pub mod dsp;
+pub mod engine;
 pub mod error;
 pub mod paths;
 pub mod permission;
 pub mod synth;
 #[cfg(test)]
 mod testing;
+pub mod tui;
 pub mod types;
 pub mod wav;

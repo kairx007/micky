@@ -12,6 +12,8 @@ pub enum MickyError {
     },
     PermissionDenied,
     NoMics,
+    /// The app was started without a terminal to draw on.
+    NotATerminal,
     MicNotFound(String),
     /// The query and a description of each mic it matched.
     AmbiguousMic(String, Vec<String>),
@@ -30,9 +32,10 @@ impl MickyError {
         }
     }
 
-    /// 1 general, 3 permission denied, 4 no usable mic. clap itself exits with 2 on wrong usage.
+    /// 1 general, 2 wrong usage (also used by clap itself), 3 permission denied, 4 no usable mic.
     pub fn exit_code(&self) -> u8 {
         match self {
+            MickyError::NotATerminal => 2,
             MickyError::PermissionDenied => 3,
             MickyError::NoMics | MickyError::MicNotFound(_) => 4,
             MickyError::Audio { .. }
@@ -55,6 +58,9 @@ impl fmt::Display for MickyError {
             MickyError::Audio { mic: None, source } => write!(f, "audio error: {source}"),
             MickyError::PermissionDenied => f.write_str(crate::permission::DENIED_MESSAGE),
             MickyError::NoMics => f.write_str("no usable microphone found"),
+            MickyError::NotATerminal => {
+                f.write_str("the app needs a terminal. To see your microphones, run: micky list")
+            }
             MickyError::MicNotFound(query) => {
                 write!(f, "no microphone matches \"{query}\"; see `micky list`")
             }
@@ -80,6 +86,7 @@ impl std::error::Error for MickyError {
             MickyError::Json(e) => Some(e),
             MickyError::PermissionDenied
             | MickyError::NoMics
+            | MickyError::NotATerminal
             | MickyError::MicNotFound(_)
             | MickyError::AmbiguousMic(..)
             | MickyError::Other(_) => None,
@@ -123,6 +130,7 @@ mod tests {
         let cases = [
             (MickyError::PermissionDenied, 3),
             (MickyError::NoMics, 4),
+            (MickyError::NotATerminal, 2),
             (MickyError::MicNotFound("x".into()), 4),
             (MickyError::AmbiguousMic("x".into(), vec![]), 1),
             (MickyError::Io(io()), 1),

@@ -1,0 +1,14 @@
+//! Colours and symbols. Only the 16 named terminal colours, so micky follows the user's theme, and
+//! never a colour without a word or symbol that says the same.
+
+use ratatui::style::{Color, Modifier, Style};
+
+pub const APP_NAME: Style = Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD);
+pub const TAB: Style = Style::new();
+pub const TAB_CURRENT: Style = Style::new().add_modifier(Modifier::REVERSED);
+pub const DIMMED: Style = Style::new().fg(Color::DarkGray);
+pub const KEY: Style = Style::new().fg(Color::Cyan);
+pub const TITLE: Style = Style::new().add_modifier(Modifier::BOLD);
+pub const MESSAGE: Style = Style::new().fg(Color::Yellow);
+
+pub const ELLIPSIS: char = '…';
