@@ -37,6 +37,18 @@ micky record [MIC]... [--optimise] [--preset P] [--seconds N] [--out DIR] [--jso
 ```
 `MIC` is an id or part of a name, resolved by `find_mic`. In all commands, results go to stdout; prompts, progress and errors go to stderr. Exit codes are the Phase 1 set: 0 ok, 1 error, 2 usage, 3 permission denied, 4 no usable mic.
 
+## Issue: Caution when the suggested mic has a noise gate
+A noise gate hides a mic's background noise while nobody speaks (see phase 5), so its speech-to-noise reading can win it the pick without a quieter background. In `suggest`, when the pick has a gate:
+- The reason ends with a caution that says to compare by ear.
+- A win or close call decided by speech-to-noise names "a higher speech-to-noise reading", never "less background noise". Equal readings are not called equal noise if either mic has a gate.
+
+A gate on the runner-up changes nothing: its real noise can only be higher. The score formula and the choice of the pick stay as they are.
+
+Files: `src/analysis/score.rs`
+
+- [ ] Tests cover a gated winner, a gated runner-up and two gated mics, for wins and close calls
+- [ ] The score of a mic is the same with and without a gate
+
 ## Issue: Unplugged-mic and Bluetooth handling
 **Noticing changes.** While Devices or Live is open, the engine lists devices every 2 s and sends `MicChanged` for differences. Do not list during a test or take: querying some Bluetooth devices can disturb audio. The error callback already sets `Lost` or `Invalidated` for open mics. Also treat a mic that delivers no frames for 2 s while others do as `Lost`, because some drivers stop without an error.
 
@@ -96,4 +108,4 @@ Files: `README.md`, `LICENSE`, `THIRD_PARTY.md`, `CHANGELOG.md`, `Cargo.toml`
 - Before the tag, by hand on this Mac: allow and deny permission, one full guided test on both mics, listen back, a 10-minute optimised take, unplugging the USB mic in each mode, and a run inside herdr.
 
 ## Done when
-All three issues are closed, CI is green, the manual pass above is recorded in the PR, and `v0.1.0` is tagged.
+All four issues are closed, CI is green, the manual pass above is recorded in the PR, and `v0.1.0` is tagged.
