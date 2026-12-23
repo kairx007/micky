@@ -19,7 +19,7 @@ src/analysis/noise.rs    noise floor and speech level
 src/analysis/hum.rs      mains hum
 src/analysis/score.rs    scoring and pick
 ```
-Add `rustfft = "6"`.
+Add `rustfft = "6"`, and `[profile.dev] opt-level = 1`: without any optimisation the FFT tests take several times longer. Overflow and debug checks stay on.
 
 ### Conventions
 Mono `f32`. Levels are RMS dB relative to 1.0 (full-scale sine = -3.01 dBFS), floored at -120. Nothing returns NaN or infinity for any input, including empty and all-zero slices. Rates from 8 kHz to 96 kHz must work, because Bluetooth mics run at 8, 16 or 24 kHz.
@@ -115,14 +115,14 @@ pub fn detect_hum(silence: &[f32], rate: u32) -> HumReport;
 pub fn frequency_range(speech: &Spectrum, noise: &Spectrum) -> (Option<f32>, Option<f32>);
 ```
 - **Scaling:** one-sided bin power `2|X|² / (N Σw²)`, without the 2 at DC and Nyquist, so that the bins sum to the signal's mean power. Input shorter than `nfft` is zero-padded and scaled for its real length.
-- **Bands:** nominal third-octave centres from 50 Hz to 20 kHz, keeping those whose upper edge (centre × 2^(1/6)) is at or below Nyquist. Split a bin across an edge in proportion. `nfft` is the next power of two at or above `rate × 0.17` (8192 at 48 kHz).
-- **Live:** `nfft` 4096 at 44.1 kHz and above, otherwise 2048; hop half of that; bands smoothed with 150 ms attack and 400 ms release. The low bands are coarse at this size, which is fine for display. All buffers are allocated in `new`.
+- **Bands:** nominal third-octave centres from 50 Hz to 20 kHz, keeping those whose upper edge is at or below Nyquist. Edges are the **exact** centre (1000 × 2^(n/3) Hz) × 2^(± 1/6), so neighbours share an edge; edges made from the rounded nominal centres leave gaps that a tone can fall into, for example at 1414 Hz. The nominal centres are only labels. Split a bin across an edge in proportion. `nfft` is the next power of two at or above `rate × 0.17` (8192 at 48 kHz).
+- **Live:** `nfft` 4096 at 44.1 kHz and above, otherwise 2048; hop half of that; bands smoothed in dB with 150 ms attack and 400 ms release. The low bands are coarse at this size, which is fine for display. All buffers are allocated in `new`.
 - **Hum:** `nfft` = next power of two at or above `rate × 0.68` (32768 at 48 kHz, 1.5 Hz bins). For base 50 and 60 Hz, check harmonics 1 to 6. A harmonic's level is the power within ± 3 bins; its prominence is that level over the median bin power 6 to 15 Hz to either side, scaled to the same number of bins. Choose the base with the larger total prominence, counting only harmonics above 10 dB (300 Hz belongs to both bases, so it never decides alone). `present` when at least 2 harmonics exceed 10 dB or the fundamental exceeds 15 dB. `level_db` is the summed power of counted harmonics.
-- **Range:** a band counts as carrying voice when it is at least 6 dB above the same band in the noise and within 50 dB of the loudest speech band. `low_hz` and `high_hz` are the centres of the lowest and highest such bands. This measures what reached the recording, not the capsule's lab response, so label it "voice range heard".
+- **Range:** a band counts as carrying voice when it is at least 6 dB above the same band in the noise and within 50 dB of the loudest speech band. `low_hz` and `high_hz` are the centres of the lowest and highest such bands, and both `None` when no speech was heard. This measures what reached the recording, not the capsule's lab response, so label it "voice range heard".
 
 Files: `src/dsp/spectrum.rs`, `src/analysis/{mod,hum}.rs`
 
-- [ ] Band powers of white noise sum to its RMS within 0.3 dB; a 1 kHz sine lands in the 1 kHz band within 0.3 dB
+- [ ] Band powers of white noise sum within 0.3 dB to its RMS, less the part above the top band (0.9 dB at 44.1 kHz); a 1 kHz sine lands in the 1 kHz band within 0.3 dB
 - [ ] 50 Hz plus harmonics at -60 dBFS under -70 dBFS noise is found as 50; the same for 60; plain noise and a lone 440 Hz tone report no hum
 - [ ] Speech-like noise low-passed steeply at 4 kHz gives `high_hz` within one band of 4 kHz
 - [ ] Bands are right at 16, 44.1 and 48 kHz
