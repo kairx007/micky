@@ -11,6 +11,9 @@ use crate::dsp::spectrum::LiveSpectrum;
 use crate::permission;
 use crate::types::{LevelReading, MicInfo, PermissionStatus, Spectrum, StreamState, ZeroCause};
 
+/// Name of the engine's thread.
+pub const THREAD: &str = "engine";
+
 const POLL: Duration = Duration::from_millis(20);
 /// Steps per `Live` event: 25 events a second.
 const LIVE_EVERY: u32 = 2;
@@ -212,7 +215,10 @@ impl Engine {
         let (commands, inbox) = channel();
         let (outbox, events) = channel();
         let mut core = EngineCore::new(backend, permission::status);
-        let thread = std::thread::spawn(move || run(&mut core, &inbox, &outbox));
+        let thread = std::thread::Builder::new()
+            .name(THREAD.into())
+            .spawn(move || run(&mut core, &inbox, &outbox))
+            .expect("the system can start a thread");
         Engine {
             commands,
             events,
@@ -221,7 +227,7 @@ impl Engine {
     }
 
     pub fn send(&self, cmd: EngineCmd) {
-        // Fails only when the thread is gone, which `is_running` reports.
+        // Fails only when the thread is gone, which `failure` reports.
         let _ = self.commands.send(cmd);
     }
 
@@ -229,9 +235,13 @@ impl Engine {
         self.events.try_iter().collect()
     }
 
-    /// False once the thread has ended, which without `Quit` means it panicked.
-    pub fn is_running(&self) -> bool {
-        self.thread.as_ref().is_some_and(|t| !t.is_finished())
+    /// Why the thread ended, if it did: without `Quit` that means it panicked.
+    pub fn failure(&mut self) -> Option<String> {
+        let thread = self.thread.take_if(|t| t.is_finished())?;
+        let payload = thread.join().err()?;
+        let text = payload.downcast_ref::<String>().map(String::as_str);
+        let text = text.or(payload.downcast_ref::<&str>().copied());
+        Some(text.unwrap_or("unknown reason").into())
     }
 }
 
@@ -463,21 +473,47 @@ mod tests {
     #[test]
     fn the_thread_answers_and_closes_mics_when_dropped() {
         let (fake, mics, _) = two();
-        let engine = Engine::spawn(Box::new(fake.clone()));
+        let mut engine = Engine::spawn(Box::new(fake.clone()));
         engine.send(EngineCmd::Monitor(mics));
-        let wait_for = |done: &dyn Fn(&EngineEvent) -> bool| {
-            for _ in 0..500 {
-                if engine.try_events().iter().any(done) {
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            panic!("no such event within 5 s");
-        };
-        wait_for(&|e| matches!(e, EngineEvent::Live(_)));
-        assert!(engine.is_running() && fake.is_open(0));
+        wait_until(|| {
+            let events = engine.try_events();
+            events.iter().any(|e| matches!(e, EngineEvent::Live(_)))
+        });
+        assert!(engine.failure().is_none() && fake.is_open(0));
         drop(engine);
         assert!(!fake.is_open(0) && !fake.is_open(1));
+    }
+
+    fn wait_until(mut done: impl FnMut() -> bool) {
+        for _ in 0..500 {
+            if done() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("nothing happened within 5 s");
+    }
+
+    #[test]
+    fn a_panic_on_the_thread_is_reported() {
+        struct Broken;
+        impl AudioBackend for Broken {
+            fn list(&self) -> crate::error::Result<crate::devices::DeviceList> {
+                panic!("broken driver");
+            }
+            fn open(&self, _: &MicInfo) -> crate::error::Result<crate::capture::MicCapture> {
+                unreachable!()
+            }
+        }
+        let mut engine = Engine::spawn(Box::new(Broken));
+        assert_eq!(engine.failure(), None);
+        engine.send(EngineCmd::Refresh);
+        let mut failure = None;
+        wait_until(|| {
+            failure = engine.failure();
+            failure.is_some()
+        });
+        assert_eq!(failure.as_deref(), Some("broken driver"));
     }
 
     #[test]

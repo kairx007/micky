@@ -13,12 +13,23 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Wrap};
 
 use crate::devices::AudioBackend;
-use crate::engine::{Engine, EngineCmd};
+use crate::engine::{self, Engine, EngineCmd};
 use crate::error::{MickyError, Result};
 use app::{Action, App, KEYS, Screen};
 
 const FRAME: Duration = Duration::from_millis(33);
 const MIN_SIZE: (u16, u16) = (60, 16);
+
+/// ratatui's panic hook restores the terminal at once. That is right for this thread, but when the
+/// engine panics the app is still drawing: then `run` notices, restores the terminal and reports.
+fn leave_engine_panics_to_run() {
+    let restore_and_report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if std::thread::current().name() != Some(engine::THREAD) {
+            restore_and_report(info);
+        }
+    }));
+}
 
 /// Restores the terminal however `run` ends. For a panic, ratatui's hook has already done it.
 struct Restore;
@@ -30,10 +41,11 @@ impl Drop for Restore {
 }
 
 pub fn run(backend: Box<dyn AudioBackend>) -> Result<()> {
-    let engine = Engine::spawn(backend);
+    let mut engine = Engine::spawn(backend);
     // Before `try_init`, which can fail halfway through.
     let _restore = Restore;
     let mut terminal = ratatui::try_init()?;
+    leave_engine_panics_to_run();
     let mut app = App::new();
     engine.send(EngineCmd::Refresh);
     loop {
@@ -43,8 +55,9 @@ pub fn run(backend: Box<dyn AudioBackend>) -> Result<()> {
                 return Ok(());
             }
         }
-        if !engine.is_running() {
-            return Err(MickyError::Other("the audio engine stopped working".into()));
+        if let Some(why) = engine.failure() {
+            let message = format!("the audio engine stopped working: {why}");
+            return Err(MickyError::Other(message));
         }
         terminal.draw(|frame| draw(&app, frame))?;
         // Every waiting key before the next draw, so holding one down cannot build up a backlog.
