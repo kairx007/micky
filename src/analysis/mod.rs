@@ -4,6 +4,7 @@
 pub mod hum;
 pub mod levels;
 pub mod noise;
+pub mod score;
 
 use std::f32::consts::FRAC_1_SQRT_2;
 
