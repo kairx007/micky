@@ -109,10 +109,10 @@ pub fn tune(m: &MicMetrics) -> MicTuning;
 | Threshold, ratio | -20 dB, 2:1 | -24 dB, 3:1 | -26 dB, 4:1 |
 | Attack / release (ms) | 15 / 200 | 8 / 150 | 5 / 120 |
 | Target loudness | -18 LUFS | -16 LUFS | -16 LUFS |
-| Leveller boost / cut (dB) | 6 / 6 | 9 / 9 | 6 / 12 |
+| Leveller boost / cut (dB) | 6 / 6 | 9 / 9 | 12 / 12 |
 | Ceiling | -1 dBFS | -1 dBFS | -1 dBFS |
 
-These are starting values; the user approves the final ones by ear. `Default for MicTuning` is neutral: 0 dB everywhere, low cut 80 Hz, no hum.
+These are starting values; the user approves the final ones by ear. Noisy Room first had a boost of 6 dB, which left speech 5 LU below its target: its compressor and tone take 11 dB off speech at the working level (measured with the synthetic voice and two macOS voices). `Default for MicTuning` is neutral: 0 dB everywhere, low cut 80 Hz, no hum.
 
 `tune` works from original audio:
 - `gain_db` = `-20 - speech_db`, clamped to -12..+24; 0 without speech.
@@ -126,7 +126,7 @@ Files: `src/optimiser/{mod,presets}.rs`
 - [ ] `tune` is tested for a quiet mic, a hot mic, hum, dull and bright spectra, a narrow-band mic and no speech; all results stay within limits
 - [ ] For each preset, `optimise` on speech plus noise ends within 2 LU of target, peaks at or below -1 dBFS and has a better SNR than the input
 - [ ] `optimise` keeps timing within 1 ms and length exact, for 44.1 and 48 kHz input
-- [ ] Clean, already good speech through Natural stays close: band levels move by less than 4 dB
+- [ ] Clean, already good speech through Natural stays close: band levels from 100 Hz up move by less than 4 dB (below that the low cut is meant to act)
 - [ ] The user has listened to all three presets on both real mics and approved them; final values are in this table
 
 ## Issue: Live processing that saves original and optimised files

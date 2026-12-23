@@ -203,6 +203,20 @@ pub struct MicTuning {
     pub air_db: f32,
 }
 
+/// Changes nothing but rumble.
+impl Default for MicTuning {
+    fn default() -> Self {
+        MicTuning {
+            gain_db: 0.0,
+            hum_base_hz: None,
+            low_cut_hz: 80.0,
+            low_mid_db: 0.0,
+            presence_db: 0.0,
+            air_db: 0.0,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MicResult {
     pub mic: MicInfo,
