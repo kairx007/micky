@@ -13,6 +13,8 @@ use crate::types::{MicId, MicInfo};
 /// More panels than this cannot be read on the Live screen.
 pub const MAX_SELECTED: usize = 4;
 
+pub const BLUETOOTH_NOTE: &str = "Bluetooth: call quality while the mic is on";
+
 /// The list of mics. The selection and the cursor follow the mic, not the row, so they survive a
 /// refresh.
 #[derive(Clone, Debug, Default)]
@@ -135,8 +137,12 @@ pub fn draw(app: &App, frame: &mut Frame, area: Rect) {
         1 => " Microphones (1 virtual input hidden) ".into(),
         n => format!(" Microphones ({n} virtual inputs hidden) "),
     };
-    let block = Block::bordered().title(title).title_style(theme::TITLE);
+    let mut block = Block::bordered().title(title).title_style(theme::TITLE);
     let rows = state.rows();
+    if rows.iter().any(MicInfo::is_bluetooth) {
+        let note = Line::styled(format!(" {BLUETOOTH_NOTE} "), theme::MESSAGE);
+        block = block.title_bottom(note);
+    }
     if rows.is_empty() {
         let text = match (&state.mics, state.hidden()) {
             (None, _) => "Looking for microphones…",
@@ -218,6 +224,19 @@ pub(crate) mod tests {
                 ..mic("rec", "Speaker Audio Recorder", Transport::Virtual)
             },
         ]
+    }
+
+    #[test]
+    fn bluetooth_mics_come_with_a_note() {
+        let show = |mics| {
+            render(&app(mics), 80, 24)
+                .join("\n")
+                .contains(BLUETOOTH_NOTE)
+        };
+        assert!(!show(desk()));
+        assert!(show(
+            [desk(), vec![mic("h", "AirPods", Transport::Bluetooth)]].concat()
+        ));
     }
 
     fn state(mics: Vec<MicInfo>) -> DevicesState {

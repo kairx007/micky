@@ -54,6 +54,11 @@ pub struct MicInfo {
 }
 
 impl MicInfo {
+    /// Using the mic of a headset switches the whole headset to call mode.
+    pub fn is_bluetooth(&self) -> bool {
+        self.transport == Transport::Bluetooth
+    }
+
     /// For people to read.
     pub fn channels_label(&self) -> String {
         match self.channels {

@@ -3,7 +3,7 @@
 use crate::capture::MicCapture;
 use crate::devices::AudioBackend;
 use crate::error::{MickyError, Result};
-use crate::types::{MicInfo, Recording, StreamState, TimeMark};
+use crate::types::{MicInfo, Recording, StreamState, TimeMark, Transport};
 
 /// One track per mic. Nothing happens in the background: call `poll` about every 20 ms, and never
 /// less often than the 2 s that the capture rings hold.
@@ -13,14 +13,29 @@ pub struct MultiRecorder {
 }
 
 struct Track {
-    capture: MicCapture,
+    /// With the rate the mic was opened with last.
+    mic: MicInfo,
+    /// `None` after reopening failed.
+    capture: Option<MicCapture>,
+    /// What to report while there is no capture.
+    last_state: StreamState,
     samples: Vec<f32>,
     marks: Vec<TimeMark>,
     /// Device frames read so far, and how many of them came before this recording.
     read: u64,
     base: u64,
     dropped_before: u64,
+    /// Polls in a row without audio.
+    idle: u32,
 }
+
+/// 2 s without audio from one mic while others deliver means that it is gone. Some drivers stop
+/// without an error.
+const MAX_IDLE: u32 = 100;
+/// A headset needs time to switch to call mode before its first audio.
+const MAX_IDLE_BLUETOOTH_START: u32 = 200;
+/// Another mic that delivered this recently counts as delivering.
+const RECENT: u32 = 25;
 
 impl MultiRecorder {
     /// Opens every mic and starts keeping audio. The second value lists the mics that failed; it
@@ -32,14 +47,7 @@ impl MultiRecorder {
         let (mut tracks, mut failed) = (Vec::new(), Vec::new());
         for mic in mics {
             match backend.open(mic) {
-                Ok(capture) => tracks.push(Track {
-                    capture,
-                    samples: Vec::new(),
-                    marks: Vec::new(),
-                    read: 0,
-                    base: 0,
-                    dropped_before: 0,
-                }),
+                Ok(capture) => tracks.push(Track::new(capture)),
                 Err(e) => failed.push((mic.clone(), e)),
             }
         }
@@ -60,10 +68,11 @@ impl MultiRecorder {
     pub fn poll(&mut self, on_block: &mut dyn FnMut(usize, &[f32])) {
         for (i, track) in self.tracks.iter_mut().enumerate() {
             let (first_sample, first_mark) = (track.samples.len(), track.marks.len());
-            let new = track
-                .capture
-                .source
-                .drain(&mut track.samples, &mut track.marks);
+            let Some(capture) = &mut track.capture else {
+                continue;
+            };
+            let new = capture.source.drain(&mut track.samples, &mut track.marks);
+            track.idle = if new > 0 { 0 } else { track.idle + 1 };
             track.read += new as u64;
             for mark in &mut track.marks[first_mark..] {
                 mark.frame -= track.base;
@@ -76,6 +85,38 @@ impl MultiRecorder {
                 track.marks.clear();
             }
         }
+        self.find_stalled();
+    }
+
+    fn find_stalled(&self) {
+        let is_running = |t: &Track| t.state() == StreamState::Running;
+        for (i, track) in self.tracks.iter().enumerate() {
+            let is_starting = track.read == 0 && track.mic.transport == Transport::Bluetooth;
+            let limit = match is_starting {
+                true => MAX_IDLE_BLUETOOTH_START,
+                false => MAX_IDLE,
+            };
+            let mut others = self.tracks.iter().enumerate().filter(|(j, _)| *j != i);
+            // A mic that changed its rate has its own explanation.
+            if is_running(track)
+                && track.idle >= limit
+                && others.any(|(_, t)| is_running(t) && t.idle < RECENT)
+                && let Some(capture) = &track.capture
+            {
+                capture.source.set_state(StreamState::Lost);
+            }
+        }
+    }
+
+    /// Closes a mic and opens it again, at whatever rate it has now. Its audio so far is
+    /// forgotten. If it fails, the mic stays closed and keeps its state.
+    pub fn reopen(&mut self, track: usize, backend: &dyn AudioBackend) -> Result<()> {
+        let track = &mut self.tracks[track];
+        track.last_state = track.state();
+        // First, because a mic must not be opened twice.
+        track.capture = None;
+        *track = Track::new(backend.open(&track.mic)?);
+        Ok(())
     }
 
     /// `true` starts a new recording at frame 0 with the next audio polled. `false` is for
@@ -86,7 +127,7 @@ impl MultiRecorder {
             track.samples = Vec::new();
             track.marks = Vec::new();
             track.base = track.read;
-            track.dropped_before = track.capture.source.dropped_frames();
+            track.dropped_before = track.dropped_ever();
         }
     }
 
@@ -102,19 +143,17 @@ impl MultiRecorder {
 
     /// Overloads the system reported since the mic was opened.
     pub fn xruns(&self, track: usize) -> u32 {
-        self.tracks[track].capture.source.xruns()
+        let capture = self.tracks[track].capture.as_ref();
+        capture.map_or(0, |c| c.source.xruns())
     }
 
     /// The open mics, in track order, with the rates they were really opened with.
     pub fn mics(&self) -> Vec<MicInfo> {
-        self.tracks.iter().map(|t| t.capture.mic.clone()).collect()
+        self.tracks.iter().map(|t| t.mic.clone()).collect()
     }
 
     pub fn states(&self) -> Vec<StreamState> {
-        self.tracks
-            .iter()
-            .map(|t| t.capture.source.state())
-            .collect()
+        self.tracks.iter().map(Track::state).collect()
     }
 
     /// Reads what is left, then stops all mics. A lost mic keeps the audio it delivered.
@@ -124,8 +163,8 @@ impl MultiRecorder {
             .into_iter()
             .map(|t| Recording {
                 dropped_frames: t.dropped(),
-                state: t.capture.source.state(),
-                mic: t.capture.mic,
+                state: t.state(),
+                mic: t.mic,
                 samples: t.samples,
                 marks: t.marks,
             })
@@ -134,8 +173,32 @@ impl MultiRecorder {
 }
 
 impl Track {
+    fn new(capture: MicCapture) -> Self {
+        Track {
+            mic: capture.mic.clone(),
+            capture: Some(capture),
+            last_state: StreamState::Running,
+            samples: Vec::new(),
+            marks: Vec::new(),
+            read: 0,
+            base: 0,
+            dropped_before: 0,
+            idle: 0,
+        }
+    }
+
+    fn state(&self) -> StreamState {
+        let capture = self.capture.as_ref();
+        capture.map_or(self.last_state, |c| c.source.state())
+    }
+
+    fn dropped_ever(&self) -> u64 {
+        let capture = self.capture.as_ref();
+        capture.map_or(0, |c| c.source.dropped_frames())
+    }
+
     fn dropped(&self) -> u64 {
-        self.capture.source.dropped_frames() - self.dropped_before
+        self.dropped_ever().saturating_sub(self.dropped_before)
     }
 }
 
@@ -145,7 +208,62 @@ mod tests {
     use crate::capture::fake::FakeBackend;
     use crate::devices::tests::mic;
     use crate::synth::white_noise;
-    use crate::types::Transport;
+
+    #[test]
+    fn a_mic_that_stops_silently_counts_as_lost() {
+        let usb = |id| {
+            (
+                mic(id, id, Transport::Usb),
+                white_noise(-20.0, 48_000, 9.0, 1),
+            )
+        };
+        let headset = (mic("h", "h", Transport::Bluetooth), vec![0.1; 500_000]);
+        let fake = FakeBackend::new(vec![usb("a"), usb("b"), headset]);
+        let mics = fake.list().unwrap().mics;
+        let (mut rec, _) = MultiRecorder::start(&fake, &mics).unwrap();
+        let mut run = |polls: u32| {
+            for _ in 0..polls {
+                fake.pump(960);
+                rec.poll(&mut |_, _| {});
+            }
+            rec.states()
+        };
+        use StreamState::*;
+        fake.stall(2, true);
+        run(10);
+        fake.stall(1, true);
+        assert_eq!(run(99), [Running, Running, Running]);
+        assert_eq!(run(1), [Running, Lost, Running]);
+        // The headset has not delivered anything yet, and gets longer.
+        assert_eq!(run(89), [Running, Lost, Running]);
+        assert_eq!(run(1), [Running, Lost, Lost]);
+        // With nothing to compare with, it may be the whole system that is busy.
+        fake.stall(0, true);
+        assert_eq!(run(300)[0], Running);
+    }
+
+    #[test]
+    fn reopening_takes_the_new_rate_or_leaves_the_mic_closed() {
+        let (fake, mics, _) = two();
+        let (mut rec, _) = MultiRecorder::start(&fake, &mics).unwrap();
+        fake.pump(960);
+        rec.poll(&mut |_, _| {});
+        fake.change_rate(1, 16_000, vec![0.5; 16_000]);
+        fake.fail_open(1, Some(cpal::ErrorKind::DeviceBusy));
+        assert!(rec.reopen(1, &fake).is_err());
+        assert!(!fake.is_open(1));
+        fake.pump(960);
+        rec.poll(&mut |_, _| {});
+        assert_eq!(rec.states()[1], StreamState::Invalidated);
+
+        fake.fail_open(1, None);
+        rec.reopen(1, &fake).unwrap();
+        fake.pump(960);
+        rec.poll(&mut |_, _| {});
+        assert_eq!(rec.states(), [StreamState::Running; 2]);
+        assert_eq!((rec.mics()[1].sample_rate, rec.frames(1)), (16_000, 320));
+        assert_eq!(rec.stop()[1].samples, vec![0.5; 320]);
+    }
 
     /// Two mics with 2 s of different audio each.
     fn two() -> (FakeBackend, Vec<MicInfo>, [Vec<f32>; 2]) {

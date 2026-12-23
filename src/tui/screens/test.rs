@@ -62,12 +62,34 @@ fn draw_ready(app: &App, frame: &mut Frame, area: Rect) {
 }
 
 fn draw_running(progress: &TestProgress, frame: &mut Frame, area: Rect) {
+    if progress.step == TestStep::Waiting {
+        let what = format!("Waiting for {}", progress.waiting_for.join(", "));
+        let mut lines = wrap(&what, area.width);
+        lines
+            .iter_mut()
+            .for_each(|l| *l = l.clone().style(theme::TITLE));
+        lines.extend(wrap(
+            "A Bluetooth mic needs a moment to switch to call mode.",
+            area.width,
+        ));
+        let [text, _, meters] = Layout::vertical([
+            Constraint::Length(lines.len() as u16),
+            Constraint::Length(1),
+            Constraint::Fill(1),
+        ])
+        .areas(area);
+        frame.render_widget(Paragraph::new(lines), text);
+        for (reading, row) in progress.live.iter().zip(meters.rows()) {
+            draw_meter(reading, frame, row);
+        }
+        return;
+    }
     let what = match progress.step {
         TestStep::Countdown => "Get comfortable. Next: stay silent",
         TestStep::Silence => "Stay silent",
         TestStep::GetReady => "Get ready to read this aloud",
         TestStep::Speech => "Read aloud. Finished early? Keep talking",
-        TestStep::Analysing => "Analysing the recordings…",
+        TestStep::Waiting | TestStep::Analysing => "Analysing the recordings…",
     };
     if progress.step == TestStep::Analysing {
         frame.render_widget(Line::styled(what, theme::TITLE), area);
@@ -155,6 +177,7 @@ mod tests {
             remaining_secs,
             step_secs: 10.0,
             live,
+            waiting_for: vec!["AirPods".into()],
         }));
         app
     }
@@ -226,6 +249,19 @@ mod tests {
         assert_eq!(filled(10.0), 0);
         assert!((38..=41).contains(&filled(5.0)), "{}", filled(5.0));
         assert!(filled(0.0) >= 78);
+    }
+
+    #[test]
+    fn waiting_names_the_mic() {
+        let app = running(TestStep::Waiting, 0.0, vec![reading("AirPods", 16_000)]);
+        for (width, height) in [(80, 24), (60, 16)] {
+            let text = words(&app, width, height);
+            assert!(
+                text.contains("Waiting for AirPods A Bluetooth mic"),
+                "{text}"
+            );
+            assert!(text.contains("dB peak"), "{text}");
+        }
     }
 
     #[test]

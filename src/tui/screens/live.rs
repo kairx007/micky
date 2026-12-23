@@ -101,11 +101,9 @@ fn title(reading: &LiveReading, width: u16) -> Line<'static> {
 fn trouble(reading: &LiveReading) -> Option<&'static str> {
     match (reading.state, reading.zero_cause) {
         (StreamState::Lost, _) => {
-            Some("UNPLUGGED. Connect the mic again, then go back with Esc and reopen it.")
+            Some("UNPLUGGED, or it stopped sending sound. It goes on here once it is back.")
         }
-        (StreamState::Invalidated, _) => {
-            Some("The mic changed its sample rate. Go back with Esc and reopen it.")
-        }
+        (StreamState::Invalidated, _) => Some("The mic changed its sample rate. Opening it again…"),
         (StreamState::Running, cause) => cause.map(permission::zero_message),
     }
 }

@@ -54,6 +54,7 @@ pub fn run(backend: Box<dyn AudioBackend>) -> Result<()> {
     let mut app = App::new();
     let mut sound = Sound::default();
     engine.send(EngineCmd::Refresh);
+    engine.send(EngineCmd::Watch(true));
     loop {
         for event in engine.try_events() {
             let actions = app.on_event(event);
