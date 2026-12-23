@@ -173,6 +173,8 @@ impl MultiRecorder {
     pub fn poll(&mut self, on_block: &mut dyn FnMut(usize, &[f32]));
     pub fn keep_audio(&mut self, keep: bool);   // false = monitoring: samples and marks are not stored
     pub fn frames(&self, track: usize) -> u64;  // frames stored in this recording
+    pub fn dropped_frames(&self, track: usize) -> u64;  // during this recording
+    pub fn xruns(&self, track: usize) -> u32;
     pub fn mics(&self) -> Vec<MicInfo>;
     pub fn states(&self) -> Vec<StreamState>;
     pub fn stop(self) -> Vec<Recording>;        // final drain included
@@ -184,11 +186,11 @@ pub struct WavStream;   // create(path, rate), write(&[f32]), finalize(self); fl
 ```
 Poll every 20 ms. `keep_audio(true)` restarts the stored recording at frame 0 and rebases mark frames; `keep_audio` defaults to true.
 
-**Clock drift.** Two mics at "48 kHz" run a few to 100 ppm apart (100 ppm is 1.5 ms over 15 s). `fit_clock` does a least-squares line through (`host_ns`, `frame`) in `f64`, centred on the means: the slope is the true rate and the line's time at frame 0 is `start_ns`. It is `reliable` only with at least 100 marks, at least 5 s of span and a rate within 1000 ppm of nominal; otherwise return the nominal rate and the first mark's time. This phase only measures drift. Phase 5 corrects it before playback.
+**Clock drift.** Two mics at "48 kHz" run a few to 100 ppm apart (100 ppm is 1.5 ms over 15 s). `fit_clock` does a least-squares line through (`host_ns`, `frame`) in `f64`, centred on the means: the slope is the true rate and the line's time at frame 0 is `start_ns`. It is `reliable` only with at least 100 marks, at least 5 s of span and a rate within 1000 ppm of nominal; otherwise return the nominal rate and the time of frame 0 worked back from the first mark at that rate (the two differ only when the first blocks were dropped). This phase only measures drift. Phase 5 corrects it before playback.
 
-`FakeBackend::new(Vec<(MicInfo, Vec<f32>)>)` returns captures fed by `pump(frames)`, with controls for rate error in ppm, start offset, dropped blocks and `set_state`. Its handle is cloneable so tests can keep one. It is a normal public module so later phases and integration tests can use it.
+`FakeBackend::new(Vec<(MicInfo, Vec<f32>)>)` returns captures fed by `pump(frames)`, counted at the first mic's nominal rate (other mics deliver what their own rate gives for the same time), with controls for rate error in ppm, start offset, dropped blocks and `set_state`. Its handle is cloneable so tests can keep one. It is a normal public module so later phases and integration tests can use it.
 
-`micky capture` now takes several mics and writes `<slug>.wav` for each; two mics with one name get `-2`. It also prints each measured rate and ppm error.
+`micky capture` now takes several mics and writes `<slug>.wav` for each; two mics with one name get `-2` (`paths::slugs`). Without `--out` nothing is saved. It also prints each measured rate and ppm error.
 
 Files: `src/capture/{multi,clock,fake}.rs`, `src/wav.rs`, `src/cli.rs`
 

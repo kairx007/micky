@@ -7,4 +7,7 @@ pub mod error;
 pub mod paths;
 pub mod permission;
 pub mod synth;
+#[cfg(test)]
+mod testing;
 pub mod types;
+pub mod wav;
