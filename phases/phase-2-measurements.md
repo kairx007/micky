@@ -145,7 +145,7 @@ Each part maps linearly to 0..1, is clamped, then multiplied by its points:
 
 Noise is not scored on its own because speech-to-noise already covers it. Level carries few points because gain can fix it.
 
-`suggest` ignores virtual mics and mics without a score, and picks the highest total. If the top two are within 3 points, set `close_call`, choose the one with the better SNR and say it is close. The reason is one plain sentence naming the part with the biggest points lead over the runner-up, with both values, for example: "USB2.0 Device: 8 dB less background noise relative to your voice than MacBook Air Microphone." With one scorable mic, say it was the only one with usable speech. With none, `pick` is `None` and the reason says why. Add a caution when the pick clips or dropped audio.
+`suggest` ignores virtual mics and mics without a score, and picks the highest total. If the top two are within 3 points, set `close_call`, choose the one with the better SNR and say it is close. The reason is one plain sentence naming the part with the biggest points lead over the runner-up, with both values, for example: "USB2.0 Device: 8 dB less background noise relative to your voice than MacBook Air Microphone (32 dB against 24 dB)." With one scorable mic, say it was the only one with usable speech. With none, `pick` is `None` and the reason says why. Add a caution when the pick clips or dropped audio.
 
 Also add a hidden `micky analyse SILENCE.wav SPEECH.wav` that prints the metrics as JSON, for checking real recordings before Phase 5 exists.
 
