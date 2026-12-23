@@ -1,11 +1,12 @@
 //! Command line types and handlers.
 
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use clap::{CommandFactory, Parser, Subcommand};
 
+use crate::analysis::analyse_mic;
 use crate::capture::clock::fit_clock;
 use crate::capture::is_all_zero;
 use crate::capture::multi::MultiRecorder;
@@ -15,7 +16,7 @@ use crate::error::{MickyError, Result};
 use crate::paths::slugs;
 use crate::permission;
 use crate::types::{MicInfo, PermissionStatus, Recording, StreamState, ZeroCause};
-use crate::wav::write_wav;
+use crate::wav::{read_wav, write_wav};
 
 const POLL: Duration = Duration::from_millis(20);
 /// How long the user gets to answer the macOS permission prompt.
@@ -49,6 +50,14 @@ pub enum Command {
         #[arg(long, value_name = "DIR")]
         out: Option<PathBuf>,
     },
+    /// Print the measurements of two recordings of one mic as JSON, for testing
+    #[command(hide = true)]
+    Analyse {
+        /// A few seconds of the room without anyone speaking
+        silence: PathBuf,
+        /// Someone speaking
+        speech: PathBuf,
+    },
 }
 
 fn seconds(text: &str) -> std::result::Result<f32, String> {
@@ -74,6 +83,7 @@ pub fn run(cli: Cli) -> Result<()> {
             };
             capture(&CpalBackend, permission::status, &options, out, err)
         }
+        Some(Command::Analyse { silence, speech }) => analyse(&silence, &speech, out),
         None => Ok(Cli::command().print_help()?),
     }
 }
@@ -132,6 +142,20 @@ fn write_table(mics: &[MicInfo], out: &mut dyn Write) -> std::io::Result<()> {
     if mics.iter().any(|m| m.is_default) {
         writeln!(out, "\n* default input")?;
     }
+    Ok(())
+}
+
+fn analyse(silence: &Path, speech: &Path, out: &mut dyn Write) -> Result<()> {
+    let (silence, rate) = read_wav(silence)?;
+    let (speech, speech_rate) = read_wav(speech)?;
+    if rate != speech_rate {
+        return Err(MickyError::Other(format!(
+            "the recordings have different rates ({rate} and {speech_rate} Hz), so they are not \
+             from one mic"
+        )));
+    }
+    let metrics = analyse_mic(&silence, &speech, rate, 0);
+    writeln!(out, "{}", serde_json::to_string_pretty(&metrics)?)?;
     Ok(())
 }
 
@@ -299,10 +323,9 @@ mod tests {
     use crate::capture::fake::FakeBackend;
     use crate::devices::DeviceList;
     use crate::devices::tests::mic;
-    use crate::synth::white_noise;
+    use crate::synth::{mix, speech_like, white_noise};
     use crate::testing::TempDir;
-    use crate::types::Transport;
-    use crate::wav::read_wav;
+    use crate::types::{MicMetrics, Transport};
 
     struct Fixed(Vec<MicInfo>);
 
@@ -452,6 +475,25 @@ mod tests {
             let end = all.len().min(start + samples.len());
             assert_eq!(samples[..end - start], all[start..end]);
         }
+    }
+
+    #[test]
+    fn analyse_prints_the_metrics_as_json() {
+        let dir = TempDir::new();
+        let path = |name| dir.path().join(name);
+        let room = |secs, seed| white_noise(-60.0, 48_000, secs, seed);
+        let speech = mix(&[&room(10.0, 2), &speech_like(-20.0, 48_000, 10.0, 3)]);
+        write_wav(&path("silence.wav"), &room(5.0, 1), 48_000).unwrap();
+        write_wav(&path("speech.wav"), &speech, 48_000).unwrap();
+        write_wav(&path("other.wav"), &speech, 44_100).unwrap();
+
+        let mut out = Vec::new();
+        analyse(&path("silence.wav"), &path("speech.wav"), &mut out).unwrap();
+        let metrics: MicMetrics = serde_json::from_slice(&out).unwrap();
+        assert!((metrics.snr_db.unwrap() - 40.0).abs() < 1.5);
+
+        let mixed = analyse(&path("silence.wav"), &path("other.wav"), &mut Vec::new());
+        assert!(mixed.unwrap_err().to_string().contains("different rates"));
     }
 
     #[test]
