@@ -89,6 +89,7 @@ pub fn speech_level_db(speech: &[f32], rate: u32, noise_db: f32) -> Option<f32>;
 pub fn snr_db(speech_db: f32, noise_db: f32) -> f32;
 ```
 - **Noise:** mean power of the quietest 80% of 50 ms frames, so one cough or bump does not spoil it.
+- **Noise gate:** `MicMetrics::zero_pct` is the share of exact zeros in the trimmed silence (added in phase 5, which explains it).
 - **Speech:** a frame is active when it is above both `noise_db + 6` and the 95th percentile frame level minus 25 dB. The speech level is the mean power of active frames. Fewer than 20 active frames (1 s) gives `None`, shown as "no speech heard".
 - **SNR:** `10 log10((Ps - Pn) / Pn)`, because active frames contain noise too. Clamped to 0..=90 dB.
 
