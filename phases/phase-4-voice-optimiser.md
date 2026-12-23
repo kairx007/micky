@@ -14,6 +14,7 @@ Clean up a voice while it records: less rumble, hum and noise, clearer tone, eve
 ```
 src/dsp/loudness.rs            LUFS (BS.1770), also used for matched playback in Phase 5
 src/optimiser/mod.rs           Stage, Chain, optimise()
+src/optimiser/filters.rs       Filters (low cut, hum, tone), Gain
 src/optimiser/dynamics.rs      Compressor, Leveller, Limiter
 src/optimiser/denoise.rs       Denoiser (nnnoiseless)
 src/optimiser/resample.rs      StreamResampler, resample_all (rubato)
@@ -55,10 +56,10 @@ pub fn integrated_lufs(x: &[f32], rate: u32) -> Option<f32>;    // None if every
 ```
 - **Loudness (BS.1770-4, mono):** K-weighting is a high shelf (1681.97 Hz, +4.0 dB, Q 0.7072) then a high-pass (38.135 Hz, Q 0.5003), with coefficients derived for the actual rate. 400 ms blocks, 75% overlap, `-0.691 + 10 log10(mean square)`, absolute gate -70, relative gate -10 LU.
 - **Compressor:** RMS detector (10 ms), 6 dB soft knee, gain smoothed in dB with separate attack and release. No make-up gain; the leveller does that.
-- **Leveller:** every 100 ms read momentary loudness. Below -45 LUFS hold the gain, so pauses are not pumped up. Otherwise move toward `target - loudness`, rising at most 3 dB/s and falling at most 6 dB/s, within the limits, and interpolate per sample.
+- **Leveller:** every 100 ms read momentary loudness. Hold the gain when that or the newest 100 ms is below -45 LUFS, so pauses are not pumped up; momentary loudness alone notices a pause up to 400 ms late. Otherwise move toward `target - loudness`, rising at most 3 dB/s and falling at most 6 dB/s, within the limits, and interpolate per sample.
 - **Limiter:** 5 ms look-ahead (240 samples). Required gain per sample, sliding minimum over the look-ahead (monotonic deque with fixed capacity), 50 ms release, then a 240-sample moving average, applied to the delayed signal. A final clamp at the ceiling guards against rounding. The ceiling is on sample peaks.
 
-Files: `src/dsp/{mod,loudness}.rs`, `src/optimiser/{mod,dynamics}.rs`
+Files: `src/dsp/{mod,loudness}.rs`, `src/optimiser/{mod,filters,dynamics}.rs`
 
 - [ ] A 997 Hz full-scale sine reads -3.0 ± 0.1 LUFS at 44.1 and 48 kHz
 - [ ] Low cut: -3 dB at its corner, at least 20 dB down an octave below; notches at least 20 dB deep and under 1 dB at ± 10%

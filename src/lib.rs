@@ -7,6 +7,7 @@ pub mod devices;
 pub mod dsp;
 pub mod engine;
 pub mod error;
+pub mod optimiser;
 pub mod paths;
 pub mod permission;
 pub mod synth;
