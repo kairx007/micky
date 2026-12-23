@@ -95,7 +95,9 @@ Files: `src/cli.rs`, `src/cli/{test,record,terminal}.rs`, `src/main.rs`, `src/ta
 
 **Release build:** `[profile.release] lto = "thin"`, `codegen-units = 1`, `strip = true`. Set version `0.1.0` and add `CHANGELOG.md`. The executor prepares all of this; the coordinator makes the tag and any GitHub release after the checks below.
 
-Files: `README.md`, `LICENSE`, `THIRD_PARTY.md`, `CHANGELOG.md`, `Cargo.toml`
+The screenshot is a text dump of the Compare screen, made from generated sounds. `tests/readme.rs` and a test in `compare.rs` fail when the keys, commands, options or that screen no longer match the README. `THIRD_PARTY.md` lists the crates in macOS builds with their notices; update it when `Cargo.lock` changes.
+
+Files: `README.md`, `LICENSE`, `THIRD_PARTY.md`, `CHANGELOG.md`, `Cargo.toml`, `tests/readme.rs`
 
 - [ ] Following only the README in a fresh clone gives a working `micky`
 - [ ] Every command and key in the README matches `--help` and `KEYS`

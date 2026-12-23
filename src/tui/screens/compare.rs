@@ -608,6 +608,17 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_readme_shows_this_screen() {
+        let app = comparing(vec![
+            result("Built-in Mic", -34.0, -62.0, true),
+            result("USB Mic", -24.0, -66.0, false),
+        ]);
+        let screen = render(&app, 80, 24).join("\n");
+        let readme = include_str!("../../../README.md");
+        assert!(readme.contains(&screen), "put this into it:\n{screen}");
+    }
+
+    #[test]
     fn the_best_mic_comes_first() {
         let session = session([two(), vec![silent("Silent"), lost("Lost")]].concat());
         let names: Vec<&str> = ranked(&session)
