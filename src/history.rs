@@ -42,10 +42,22 @@ pub fn session_dir(root: &Path, id: &str) -> PathBuf {
 /// Makes a directory for a new session and names it after the local time. Its name is the id.
 /// Only the user can look inside, because it will hold recordings of a voice.
 pub fn new_session(root: &Path) -> Result<PathBuf> {
-    let id = jiff::ZonedDateTime::now()
-        .strftime("%Y%m%d-%H%M%S")
-        .to_string();
-    create_unused(&sessions(root), &id)
+    create_unused(&sessions(root), &now())
+}
+
+/// Makes a directory for the files of `micky record`, in the same way.
+pub fn new_recording(root: &Path) -> Result<PathBuf> {
+    create_unused(&root.join("recordings"), &now())
+}
+
+/// Makes a private directory for files that will be deleted again.
+pub fn new_scratch(temporary: &Path) -> Result<PathBuf> {
+    create_unused(temporary, &format!("micky-{}", std::process::id()))
+}
+
+fn now() -> String {
+    let now = jiff::ZonedDateTime::now();
+    now.strftime("%Y%m%d-%H%M%S").to_string()
 }
 
 fn create_unused(sessions: &Path, id: &str) -> Result<PathBuf> {

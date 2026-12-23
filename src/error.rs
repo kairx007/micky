@@ -20,6 +20,10 @@ pub enum MickyError {
     Io(std::io::Error),
     Wav(hound::Error),
     Json(serde_json::Error),
+    /// The command line asks for something impossible.
+    Usage(String),
+    /// The user ended a command before it had a result.
+    Cancelled,
     Other(String),
 }
 
@@ -35,7 +39,7 @@ impl MickyError {
     /// 1 general, 2 wrong usage (also used by clap itself), 3 permission denied, 4 no usable mic.
     pub fn exit_code(&self) -> u8 {
         match self {
-            MickyError::NotATerminal => 2,
+            MickyError::NotATerminal | MickyError::Usage(_) => 2,
             MickyError::PermissionDenied => 3,
             MickyError::NoMics | MickyError::MicNotFound(_) => 4,
             MickyError::Audio { .. }
@@ -43,7 +47,26 @@ impl MickyError {
             | MickyError::Io(_)
             | MickyError::Wav(_)
             | MickyError::Json(_)
+            | MickyError::Cancelled
             | MickyError::Other(_) => 1,
+        }
+    }
+
+    /// For scripts, in JSON output. These never change.
+    pub fn code(&self) -> &'static str {
+        match self {
+            MickyError::Audio { .. } => "audio",
+            MickyError::PermissionDenied => "permission_denied",
+            MickyError::NoMics => "no_mics",
+            MickyError::NotATerminal => "not_a_terminal",
+            MickyError::MicNotFound(_) => "mic_not_found",
+            MickyError::AmbiguousMic(..) => "ambiguous_mic",
+            MickyError::Io(_) => "io",
+            MickyError::Wav(_) => "wav",
+            MickyError::Json(_) => "json",
+            MickyError::Usage(_) => "usage",
+            MickyError::Cancelled => "cancelled",
+            MickyError::Other(_) => "other",
         }
     }
 }
@@ -72,7 +95,8 @@ impl fmt::Display for MickyError {
             MickyError::Io(e) => write!(f, "file error: {e}"),
             MickyError::Wav(e) => write!(f, "WAV error: {e}"),
             MickyError::Json(e) => write!(f, "JSON error: {e}"),
-            MickyError::Other(message) => f.write_str(message),
+            MickyError::Cancelled => f.write_str("cancelled"),
+            MickyError::Usage(message) | MickyError::Other(message) => f.write_str(message),
         }
     }
 }
@@ -89,6 +113,8 @@ impl std::error::Error for MickyError {
             | MickyError::NotATerminal
             | MickyError::MicNotFound(_)
             | MickyError::AmbiguousMic(..)
+            | MickyError::Usage(_)
+            | MickyError::Cancelled
             | MickyError::Other(_) => None,
         }
     }
