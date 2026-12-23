@@ -27,6 +27,20 @@ impl Transport {
     pub fn is_virtual(self) -> bool {
         self == Transport::Virtual
     }
+
+    /// For people to read.
+    pub fn label(self) -> &'static str {
+        match self {
+            Transport::BuiltIn => "Built-in",
+            Transport::Usb => "USB",
+            Transport::Bluetooth => "Bluetooth",
+            Transport::Virtual => "Virtual",
+            Transport::Aggregate => "Aggregate",
+            Transport::Continuity => "Continuity",
+            Transport::Other => "Other",
+            Transport::Unknown => "Unknown",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

@@ -13,7 +13,7 @@ pub enum MickyError {
     PermissionDenied,
     NoMics,
     MicNotFound(String),
-    /// The query and the names it matched.
+    /// The query and a description of each mic it matched.
     AmbiguousMic(String, Vec<String>),
     Io(std::io::Error),
     Wav(hound::Error),

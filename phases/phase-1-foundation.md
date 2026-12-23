@@ -84,7 +84,7 @@ Hand-written `Display`, `Error` and `From`. Exit codes: 1 general, 2 usage (clap
 - `Device::name()` is gone; use `description()?.name()` and `id()?`. `DeviceId` round-trips through `Display`/`FromStr`; `DeviceId::id()` is the CoreAudio UID.
 - On macOS `description()` fills in only name, direction and aggregate. It does **not** report USB, Bluetooth or virtual, so micky asks CoreAudio itself.
 - `default_input_config()` returns the device's current format. Always use it: requesting another rate changes the device for every app.
-- `build_input_stream` on an output-only device records system audio through loopback. List only devices where `supports_input()` is true.
+- `build_input_stream` on an output-only device records system audio through loopback. List only devices with an input config that has channels, from `supported_input_configs()`. Do not use `supports_input()`: it also returns false when the query fails, which would hide a broken mic without a warning.
 - `InputCallbackInfo::timestamp().capture` is on the shared mach host clock, so times from different mics are comparable.
 - The error callback gets `DeviceNotAvailable` (unplugged), `StreamInvalidated` (rate changed) and `Xrun`. `Xrun` arrives **on the real-time thread**, so this callback must be real-time safe too.
 
@@ -106,11 +106,11 @@ Files: `Cargo.toml`, `Cargo.lock`, `src/{main,lib,cli,types,error,paths,synth}.r
 ```rust
 pub trait AudioBackend: Send {
     fn list(&self) -> Result<Vec<MicInfo>>;                    // includes virtual mics
-    fn open(&self, mic: &MicInfo) -> Result<MicCapture>;       // running when returned
+    fn open(&self, mic: &MicInfo) -> Result<MicCapture>;       // running when returned; added with MicCapture in the next issue
 }
 pub struct CpalBackend;
 pub fn visible(mics: &[MicInfo], show_virtual: bool) -> Vec<MicInfo>;
-pub fn find_mic(mics: &[MicInfo], query: &str) -> Result<MicInfo>; // exact id, else name substring, ignoring case
+pub fn find_mic(mics: &[MicInfo], query: &str) -> Result<MicInfo>; // exact id, else name substring, ignoring case; an ambiguous result lists names with ids
 pub(crate) fn transport_for_uid(uid: &str) -> Transport;       // transport.rs
 ```
 `transport_for_uid`: read `kAudioHardwarePropertyTranslateUIDToDevice` on `kAudioObjectSystemObject` with a `CFString` pointer as qualifier, then `kAudioDevicePropertyTransportType` (`u32`) in global scope, and map the `kAudioDeviceTransportType*` constants (Bluetooth and BluetoothLE to `Bluetooth`; the ContinuityCapture ones to `Continuity`). Any failure gives `Unknown`. Keep the constant mapping in a pure function.
