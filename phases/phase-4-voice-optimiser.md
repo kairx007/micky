@@ -20,6 +20,7 @@ src/optimiser/denoise.rs       Denoiser (nnnoiseless)
 src/optimiser/resample.rs      StreamResampler, resample_all (rubato)
 src/optimiser/presets.rs       PresetParams, tune()
 src/optimiser/live.rs          LiveOptimiser
+src/take.rs                    TakeRequest, TakeFile, TakeTrack (the files of one mic)
 ```
 Add `nnnoiseless = { version = "0.5", default-features = false }` (skips its command-line dependencies) and `rubato = "5"`. Both build on Rust 1.97.
 
@@ -141,11 +142,13 @@ pub struct TakeFile { pub mic: MicInfo, pub original: PathBuf, pub optimised: Op
 ```
 In `EngineCore::step` each new block goes first to the original's `WavStream`, then to `LiveOptimiser` (resampler, chain, `WavStream` at 48 kHz). `finish` pushes `latency()` zeros through and trims, so both files start and end together. `StopTake` drains the recorder first. Use `keep_audio(false)`: long takes live on disk, not in memory. `Live` events continue during a take.
 
-Files are `<slug>.wav` (mic's own rate) and `<slug>.optimised.wav` (48 kHz), both 32-bit float mono, in a directory the caller picks. If the optimiser or its file fails, stop only the optimised file, report it and keep recording the original. A lost mic closes its files and keeps what was captured; the other mics go on.
+Files are `<slug>.wav` (mic's own rate) and `<slug>.optimised.wav` (48 kHz), both 32-bit float mono, in a directory the caller picks, which is created if needed. Files of the same name are replaced, so callers pick a new directory. If the optimiser or its file fails, stop only the optimised file, delete the part already written, report it as `Error` and keep recording the original. If an original cannot be written, only its mic stops. If a take cannot start, `Error` and `Stopped` follow.
 
-Extend the hidden command for listening tests: `micky capture ... --optimise [--preset natural|clear-voice|noisy-room]`, plus `micky optimise IN.wav OUT.wav --preset P` to try presets on one existing recording.
+A take opens its mics itself, instead of any being monitored, and closes them at the end. `Stop`, `Quit`, a new `Monitor` and dropping the engine finish a running take first, so its files are always complete. A lost mic closes its files and keeps what was captured; the other mics go on.
 
-Files: `src/optimiser/live.rs`, `src/engine.rs`, `src/cli.rs`
+Extend the hidden command for listening tests: `micky capture ... --out DIR --optimise [--preset natural|clear-voice|noisy-room]` records a real take with neutral tuning and reports when a mic falls silent. `micky optimise IN.wav OUT.wav --preset P [--silence ROOM.wav]` tries presets on one existing recording; with a recording of the silent room it fits the settings to the mic, as the guided test will.
+
+Files: `src/optimiser/live.rs`, `src/take.rs`, `src/engine.rs`, `src/cli.rs`
 
 - [ ] With `FakeBackend`, the original file is bit-identical to the input, with and without optimising
 - [ ] Live output equals `optimise()` on the same audio within -80 dB, for uneven block sizes

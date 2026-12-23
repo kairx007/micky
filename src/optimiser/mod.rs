@@ -3,6 +3,7 @@
 pub mod denoise;
 pub mod dynamics;
 pub mod filters;
+pub mod live;
 pub mod presets;
 pub mod resample;
 

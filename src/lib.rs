@@ -11,6 +11,7 @@ pub mod optimiser;
 pub mod paths;
 pub mod permission;
 pub mod synth;
+pub mod take;
 #[cfg(test)]
 mod testing;
 pub mod tui;

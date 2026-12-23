@@ -183,12 +183,15 @@ pub struct Suggestion {
     pub reason: String,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]
 pub enum Preset {
+    /// Light clean-up
     Natural,
+    /// For most recordings
     #[default]
     ClearVoice,
+    /// Strong clean-up
     NoisyRoom,
 }
 

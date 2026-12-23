@@ -11,12 +11,19 @@ use crate::capture::clock::fit_clock;
 use crate::capture::is_all_zero;
 use crate::capture::multi::MultiRecorder;
 use crate::devices::{AudioBackend, CpalBackend, find_mic, visible};
-use crate::dsp::rms_db;
+use crate::dsp::loudness::integrated_lufs;
+use crate::dsp::{amp_to_db, rms_db};
+use crate::engine::{EngineCmd, EngineCore, EngineEvent};
 use crate::error::{MickyError, Result};
+use crate::optimiser::presets::tune;
+use crate::optimiser::{CHAIN_RATE, optimise};
 use crate::paths::slugs;
 use crate::permission;
+use crate::take::{TakeFile, TakeRequest};
 use crate::tui;
-use crate::types::{MicInfo, PermissionStatus, Recording, StreamState, ZeroCause};
+use crate::types::{
+    MicInfo, MicMetrics, MicTuning, PermissionStatus, Preset, Recording, StreamState, ZeroCause,
+};
 use crate::wav::{read_wav, write_wav};
 
 const POLL: Duration = Duration::from_millis(20);
@@ -50,6 +57,24 @@ pub enum Command {
         /// Save a WAV per mic here, replacing earlier ones
         #[arg(long, value_name = "DIR")]
         out: Option<PathBuf>,
+        /// Record straight to disk and save a cleaned-up copy as well
+        #[arg(long, requires = "out")]
+        optimise: bool,
+        #[arg(long, value_enum, default_value_t, requires = "optimise")]
+        preset: Preset,
+    },
+    /// Clean up an existing recording, for testing
+    #[command(hide = true)]
+    Optimise {
+        input: PathBuf,
+        /// Replaced if it exists
+        output: PathBuf,
+        #[arg(long, value_enum, default_value_t)]
+        preset: Preset,
+        /// A few seconds of the same room without anyone speaking. With it the settings are
+        /// fitted to the mic, as a guided test does
+        #[arg(long, value_name = "WAV")]
+        silence: Option<PathBuf>,
     },
     /// Print the measurements of two recordings of one mic as JSON, for testing
     #[command(hide = true)]
@@ -76,6 +101,25 @@ pub fn run(cli: Cli) -> Result<()> {
             mics,
             seconds,
             out: out_dir,
+            optimise: true,
+            preset,
+        }) => {
+            let request = TakeRequest {
+                mics: choose_mics(&CpalBackend.list()?.mics, &mics)?
+                    .into_iter()
+                    .map(|mic| (mic, MicTuning::default()))
+                    .collect(),
+                preset: Some(preset),
+                dir: out_dir.expect("clap requires it"),
+            };
+            let core = EngineCore::new(Box::new(CpalBackend), permission::status);
+            take(core, request, Duration::from_secs_f32(seconds), out, err)
+        }
+        Some(Command::Capture {
+            mics,
+            seconds,
+            out: out_dir,
+            ..
         }) => {
             let options = CaptureOptions {
                 mics,
@@ -85,6 +129,12 @@ pub fn run(cli: Cli) -> Result<()> {
             capture(&CpalBackend, permission::status, &options, out, err)
         }
         Some(Command::Analyse { silence, speech }) => analyse(&silence, &speech, out),
+        Some(Command::Optimise {
+            input,
+            output,
+            preset,
+            silence,
+        }) => optimise_file(&input, &output, preset, silence.as_deref(), out),
         None if std::io::stdout().is_terminal() => tui::run(Box::new(CpalBackend)),
         None => Err(MickyError::NotATerminal),
     }
@@ -144,16 +194,117 @@ fn write_table(mics: &[MicInfo], out: &mut dyn Write) -> std::io::Result<()> {
 }
 
 fn analyse(silence: &Path, speech: &Path, out: &mut dyn Write) -> Result<()> {
-    let (silence, rate) = read_wav(silence)?;
-    let (speech, speech_rate) = read_wav(speech)?;
-    if rate != speech_rate {
+    let (speech, rate) = read_wav(speech)?;
+    let metrics = measure(silence, &speech, rate)?;
+    writeln!(out, "{}", serde_json::to_string_pretty(&metrics)?)?;
+    Ok(())
+}
+
+fn measure(silence: &Path, speech: &[f32], rate: u32) -> Result<MicMetrics> {
+    let (silence, silence_rate) = read_wav(silence)?;
+    if rate != silence_rate {
         return Err(MickyError::Other(format!(
-            "the recordings have different rates ({rate} and {speech_rate} Hz), so they are not \
+            "the recordings have different rates ({silence_rate} and {rate} Hz), so they are not \
              from one mic"
         )));
     }
-    let metrics = analyse_mic(&silence, &speech, rate, 0);
-    writeln!(out, "{}", serde_json::to_string_pretty(&metrics)?)?;
+    Ok(analyse_mic(&silence, speech, rate, 0))
+}
+
+fn optimise_file(
+    input: &Path,
+    output: &Path,
+    preset: Preset,
+    silence: Option<&Path>,
+    out: &mut dyn Write,
+) -> Result<()> {
+    let (x, rate) = read_wav(input)?;
+    let tuning = match silence {
+        Some(silence) => tune(&measure(silence, &x, rate)?),
+        None => MicTuning::default(),
+    };
+    let y = optimise(&x, rate, preset, &tuning)?;
+    write_wav(output, &y, CHAIN_RATE)?;
+    writeln!(out, "{tuning:?}")?;
+    for (name, x, rate) in [("before", &x, rate), ("after", &y, CHAIN_RATE)] {
+        let loudness = match integrated_lufs(x, rate) {
+            Some(lufs) => format!("{lufs:.1} LUFS"),
+            None => "too quiet to measure".into(),
+        };
+        let peak = amp_to_db(x.iter().fold(0.0, |peak, s| s.abs().max(peak)));
+        writeln!(out, "{name}: {loudness}, peak {peak:.1} dBFS")?;
+    }
+    Ok(())
+}
+
+/// Records to files for `length`, and reports silence from a mic when it starts and ends.
+fn take(
+    mut core: EngineCore,
+    request: TakeRequest,
+    length: Duration,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<()> {
+    let begun = Instant::now();
+    let mut silent: Vec<Option<ZeroCause>> = Vec::new();
+    let mut events = core.handle(EngineCmd::StartTake(request));
+    let mut stopping = false;
+    loop {
+        for event in events {
+            match event {
+                EngineEvent::MicFailed { message, .. } | EngineEvent::Error(message) => {
+                    writeln!(err, "micky: {message}")?;
+                }
+                EngineEvent::Live(readings) => {
+                    silent.resize(readings.len(), None);
+                    for (was, now) in silent.iter_mut().zip(readings) {
+                        if *was != now.zero_cause {
+                            *was = now.zero_cause;
+                            let (at, name) = (begun.elapsed().as_secs_f32(), &now.mic.name);
+                            let what = now.zero_cause.map_or("has sound", permission::zero_message);
+                            writeln!(out, "{at:.1} s: {name}: {what}")?;
+                            out.flush()?;
+                        }
+                    }
+                }
+                EngineEvent::TakeFinished(files) => {
+                    for file in files {
+                        write_take_file(&file, out)?;
+                    }
+                    return Ok(());
+                }
+                EngineEvent::Stopped => {
+                    return Err(MickyError::Other("nothing was recorded".into()));
+                }
+                _ => {}
+            }
+        }
+        if stopping {
+            return Ok(());
+        }
+        stopping = begun.elapsed() >= length;
+        events = match stopping {
+            true => core.handle(EngineCmd::StopTake),
+            false => {
+                std::thread::sleep(POLL);
+                core.step()
+            }
+        };
+    }
+}
+
+fn write_take_file(file: &TakeFile, out: &mut dyn Write) -> Result<()> {
+    writeln!(
+        out,
+        "{}: {:.3} s, {} dropped, {:?}",
+        file.mic.name, file.secs, file.dropped_frames, file.state
+    )?;
+    for path in [Some(&file.original), file.optimised.as_ref()]
+        .into_iter()
+        .flatten()
+    {
+        writeln!(out, "wrote {}", path.display())?;
+    }
     Ok(())
 }
 
@@ -323,9 +474,9 @@ mod tests {
     use crate::capture::fake::FakeBackend;
     use crate::devices::DeviceList;
     use crate::devices::tests::mic;
-    use crate::synth::{mix, speech_like, white_noise};
+    use crate::synth::{mix, speech_like, voice_like, white_noise};
     use crate::testing::TempDir;
-    use crate::types::{MicMetrics, Transport};
+    use crate::types::Transport;
 
     struct Fixed(Vec<MicInfo>);
 
@@ -419,6 +570,20 @@ mod tests {
         out_dir: Option<&std::path::Path>,
     ) -> (Result<()>, String) {
         let fake = FakeBackend::new(mics);
+        let options = CaptureOptions {
+            mics: queries.iter().map(|q| q.to_string()).collect(),
+            length: Duration::from_millis(400),
+            out_dir: out_dir.map(Into::into),
+        };
+        while_pumping(&fake, |out| {
+            capture(&fake, permission, &options, out, &mut Vec::new())
+        })
+    }
+
+    fn while_pumping(
+        fake: &FakeBackend,
+        run: impl FnOnce(&mut dyn Write) -> Result<()>,
+    ) -> (Result<()>, String) {
         let pump = fake.clone();
         let done = std::sync::Arc::new(());
         let running = std::sync::Arc::downgrade(&done);
@@ -434,13 +599,8 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(5));
             }
         });
-        let options = CaptureOptions {
-            mics: queries.iter().map(|q| q.to_string()).collect(),
-            length: Duration::from_millis(400),
-            out_dir: out_dir.map(Into::into),
-        };
         let mut out = Vec::new();
-        let result = capture(&fake, permission, &options, &mut out, &mut Vec::new());
+        let result = run(&mut out);
         drop(done);
         pumping.join().unwrap();
         (result, String::from_utf8(out).unwrap())
@@ -494,6 +654,80 @@ mod tests {
 
         let mixed = analyse(&path("silence.wav"), &path("other.wav"), &mut Vec::new());
         assert!(mixed.unwrap_err().to_string().contains("different rates"));
+    }
+
+    #[test]
+    fn a_take_saves_both_files_and_reports_silence() {
+        let dir = TempDir::new();
+        let fake = FakeBackend::new(vec![
+            (mic("a", "Mic A", Transport::Usb), noise(1)),
+            (mic("s", "Silent", Transport::Usb), vec![]),
+        ]);
+        let request = |fail: bool| TakeRequest {
+            mics: fake
+                .list()
+                .unwrap()
+                .mics
+                .into_iter()
+                .map(|m| (m, MicTuning::default()))
+                .collect(),
+            preset: Some(Preset::Natural),
+            dir: dir.path().join(if fail { "mic-a.wav/no" } else { "" }),
+        };
+        let core = || EngineCore::new(Box::new(fake.clone()), || PermissionStatus::Authorized);
+        let length = Duration::from_millis(400);
+        let (result, out) = while_pumping(&fake, |out| {
+            take(core(), request(false), length, out, &mut Vec::new())
+        });
+        result.unwrap();
+        assert!(out.contains(" s: Silent: The mic is on but"), "{out}");
+        assert_eq!(out.matches("0 dropped, Running").count(), 2, "{out}");
+        assert_eq!(out.matches("wrote ").count(), 4, "{out}");
+        let (samples, _) = read_wav(&dir.path().join("mic-a.wav")).unwrap();
+        assert!(samples.len() > 48_000 && samples == noise(1)[..samples.len()]);
+        assert!(dir.path().join("silent.optimised.wav").exists());
+
+        let mut err = Vec::new();
+        let result = take(core(), request(true), length, &mut Vec::new(), &mut err);
+        assert!(result.is_err());
+        assert!(String::from_utf8(err).unwrap().contains("cannot record to"));
+    }
+
+    #[test]
+    fn optimising_a_file_fits_the_mic_if_it_knows_the_silence() {
+        let dir = TempDir::new();
+        let path = |name| dir.path().join(name);
+        let room = |secs, seed| white_noise(-70.0, 44_100, secs, seed);
+        let speech = mix(&[&room(6.0, 2), &voice_like(-40.0, 44_100, 6.0)]);
+        write_wav(&path("silence.wav"), &room(3.0, 1), 44_100).unwrap();
+        write_wav(&path("speech.wav"), &speech, 44_100).unwrap();
+        let run = |silence: Option<&Path>| {
+            let mut out = Vec::new();
+            let (input, output) = (path("speech.wav"), path("out.wav"));
+            optimise_file(&input, &output, Preset::ClearVoice, silence, &mut out).unwrap();
+            let (y, rate) = read_wav(&output).unwrap();
+            assert_eq!((y.len(), rate), (288_000, 48_000));
+            let loudness = integrated_lufs(&y, rate).unwrap();
+            let out = String::from_utf8(out).unwrap();
+            assert!(out.contains(&format!("after: {loudness:.1} LUFS")), "{out}");
+            loudness
+        };
+        let (plain, fitted) = (run(None), run(Some(&path("silence.wav"))));
+        assert!(
+            fitted > plain + 5.0 && (fitted + 16.0).abs() < 2.0,
+            "{plain} {fitted}"
+        );
+    }
+
+    #[test]
+    fn presets_need_optimising_and_that_needs_a_place() {
+        let parse = |args: &str| Cli::try_parse_from(args.split(' '));
+        assert!(parse("micky capture --optimise --out x --preset noisy-room").is_ok());
+        assert!(parse("micky capture --out x").is_ok());
+        assert!(parse("micky capture --optimise").is_err());
+        assert!(parse("micky capture --out x --preset natural").is_err());
+        assert!(parse("micky optimise a b --preset clear-voice").is_ok());
+        assert!(parse("micky optimise a b --preset loud").is_err());
     }
 
     #[test]
