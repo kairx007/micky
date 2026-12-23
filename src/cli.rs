@@ -1,10 +1,10 @@
 //! Command line types and handlers.
 
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use clap::{CommandFactory, Parser, Subcommand};
+use clap::{Parser, Subcommand};
 
 use crate::analysis::analyse_mic;
 use crate::capture::clock::fit_clock;
@@ -15,6 +15,7 @@ use crate::dsp::rms_db;
 use crate::error::{MickyError, Result};
 use crate::paths::slugs;
 use crate::permission;
+use crate::tui;
 use crate::types::{MicInfo, PermissionStatus, Recording, StreamState, ZeroCause};
 use crate::wav::{read_wav, write_wav};
 
@@ -84,7 +85,8 @@ pub fn run(cli: Cli) -> Result<()> {
             capture(&CpalBackend, permission::status, &options, out, err)
         }
         Some(Command::Analyse { silence, speech }) => analyse(&silence, &speech, out),
-        None => Ok(Cli::command().print_help()?),
+        None if std::io::stdout().is_terminal() => tui::run(Box::new(CpalBackend)),
+        None => Err(MickyError::NotATerminal),
     }
 }
 
@@ -318,6 +320,8 @@ fn record(recorder: &mut MultiRecorder, length: Duration) {
 
 #[cfg(test)]
 mod tests {
+    use clap::CommandFactory;
+
     use super::*;
     use crate::capture::MicCapture;
     use crate::capture::fake::FakeBackend;

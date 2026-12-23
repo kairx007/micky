@@ -20,6 +20,7 @@ objc2-core-audio = "0.3"
 objc2-core-foundation = "0.3"
 objc2-av-foundation = { version = "0.3", default-features = false, features = ["std", "AVCaptureDevice", "AVMediaFormat"] }
 rustfft = "6"
+ratatui = "0.30"
 
 # Signal processing is far too slow without any optimisation, above all in tests. Overflow and
 # debug checks stay on.

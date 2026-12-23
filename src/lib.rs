@@ -12,5 +12,6 @@ pub mod permission;
 pub mod synth;
 #[cfg(test)]
 mod testing;
+pub mod tui;
 pub mod types;
 pub mod wav;

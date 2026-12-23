@@ -1,0 +1,275 @@
+//! The terminal app.
+
+pub mod app;
+pub mod screens;
+pub mod theme;
+
+use std::time::Duration;
+
+use ratatui::Frame;
+use ratatui::crossterm::event::{self, Event};
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Paragraph, Wrap};
+
+use crate::devices::AudioBackend;
+use crate::engine::{Engine, EngineCmd};
+use crate::error::{MickyError, Result};
+use app::{Action, App, KEYS, Screen};
+
+const FRAME: Duration = Duration::from_millis(33);
+const MIN_SIZE: (u16, u16) = (60, 16);
+
+/// Restores the terminal however `run` ends. For a panic, ratatui's hook has already done it.
+struct Restore;
+
+impl Drop for Restore {
+    fn drop(&mut self) {
+        ratatui::restore();
+    }
+}
+
+pub fn run(backend: Box<dyn AudioBackend>) -> Result<()> {
+    let engine = Engine::spawn(backend);
+    // Before `try_init`, which can fail halfway through.
+    let _restore = Restore;
+    let mut terminal = ratatui::try_init()?;
+    let mut app = App::new();
+    engine.send(EngineCmd::Refresh);
+    loop {
+        for event in engine.try_events() {
+            let actions = app.on_event(event);
+            if perform(actions, &engine) {
+                return Ok(());
+            }
+        }
+        if !engine.is_running() {
+            return Err(MickyError::Other("the audio engine stopped working".into()));
+        }
+        terminal.draw(|frame| draw(&app, frame))?;
+        // Every waiting key before the next draw, so holding one down cannot build up a backlog.
+        let mut wait = FRAME;
+        while event::poll(wait)? {
+            wait = Duration::ZERO;
+            if let Event::Key(key) = event::read()?
+                && key.is_press()
+                && perform(app.on_key(key), &engine)
+            {
+                return Ok(());
+            }
+        }
+    }
+}
+
+/// Returns true when it is time to quit.
+fn perform(actions: Vec<Action>, engine: &Engine) -> bool {
+    for action in actions {
+        match action {
+            Action::None => {}
+            Action::Quit => return true,
+            Action::Send(cmd) => engine.send(cmd),
+        }
+    }
+    false
+}
+
+/// Pure: the same app always gives the same cells.
+pub fn draw(app: &App, frame: &mut Frame) {
+    let area = frame.area();
+    if area.width < MIN_SIZE.0 || area.height < MIN_SIZE.1 {
+        let text = "Make the window larger (60×16 or more)";
+        frame.render_widget(Paragraph::new(text).wrap(Wrap { trim: true }), area);
+        return;
+    }
+    let [header, body, message, footer] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Fill(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ])
+    .areas(area);
+    frame.render_widget(header_line(app), header);
+    draw_body(app, frame, body);
+    if let Some(text) = &app.message {
+        let text = clip(text, message.width as usize);
+        frame.render_widget(Line::styled(text, theme::MESSAGE), message);
+    }
+    frame.render_widget(footer_line(app.screen, footer.width as usize), footer);
+    if app.show_help {
+        screens::help::draw(frame, area);
+    }
+}
+
+fn draw_body(app: &App, frame: &mut Frame, area: Rect) {
+    let text = match app.screen {
+        Screen::Live => format!("{} inputs open", app.live.len()),
+        _ => format!("{} inputs found", app.mics.len()),
+    };
+    frame.render_widget(Paragraph::new(text), area);
+}
+
+fn header_line(app: &App) -> Line<'static> {
+    let mut spans = vec![Span::styled("micky ", theme::APP_NAME)];
+    for (i, screen) in Screen::ALL.into_iter().enumerate() {
+        let style = match screen {
+            s if s == app.screen => theme::TAB_CURRENT,
+            s if s.is_available() => theme::TAB,
+            _ => theme::DIMMED,
+        };
+        spans.push(Span::styled(
+            format!(" {} {} ", i + 1, screen.name()),
+            style,
+        ));
+    }
+    Line::from(spans)
+}
+
+/// The keys that work now: help and quit, then the screen's own, then the rest, as far as they fit.
+fn footer_line(screen: Screen, width: usize) -> Line<'static> {
+    let global = || KEYS.iter().filter(|(place, ..)| place.is_none());
+    let own = KEYS.iter().filter(|(place, ..)| *place == Some(screen));
+    let mut line = Line::default();
+    for (_, key, what) in global().take(2).chain(own).chain(global().skip(2)) {
+        let gap = if line.width() == 0 { "" } else { "  " };
+        let item = [
+            Span::raw(gap),
+            Span::styled(*key, theme::KEY),
+            Span::raw(" "),
+            Span::raw(*what),
+        ];
+        if line.width() + item.iter().map(Span::width).sum::<usize>() > width {
+            break;
+        }
+        line.extend(item);
+    }
+    line
+}
+
+/// Shortens text that is wider than `width` cells, ending it in `…`.
+pub fn clip(text: &str, width: usize) -> String {
+    if Span::raw(text).width() <= width {
+        return text.into();
+    }
+    let mut clipped = String::new();
+    for c in text.chars() {
+        clipped.push(c);
+        if Span::raw(clipped.as_str()).width() + 1 > width {
+            clipped.pop();
+            break;
+        }
+    }
+    if width > 0 {
+        clipped.push(theme::ELLIPSIS);
+    }
+    clipped
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use app::tests::press;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::buffer::Buffer;
+
+    pub(crate) fn render_buffer(app: &App, width: u16, height: u16) -> Buffer {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| draw(app, frame)).unwrap();
+        terminal.backend().buffer().clone()
+    }
+
+    /// The screen as lines of text.
+    pub(crate) fn render(app: &App, width: u16, height: u16) -> Vec<String> {
+        let buffer = render_buffer(app, width, height);
+        let row = |y| {
+            (0..width)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect::<String>()
+        };
+        (0..height).map(|y| row(y).trim_end().to_owned()).collect()
+    }
+
+    #[test]
+    fn header_message_and_footer_are_in_place() {
+        for (width, height) in [(80, 24), (120, 40), (60, 16)] {
+            let mut app = App::new();
+            press(&mut app, '3');
+            let lines = render(&app, width, height);
+            assert_eq!(
+                lines[0],
+                "micky  1 Devices  2 Live  3 Test  4 Compare  5 Listen  6 History"
+                    .get(..width as usize)
+                    .unwrap_or("micky  1 Devices  2 Live  3 Test  4 Compare  5 Listen  6 History")
+                    .trim_end()
+            );
+            let last = lines.len() - 1;
+            assert_eq!(lines[last - 1], "Not available yet");
+            assert!(lines[last].starts_with("? Help  q Quit"), "{}", lines[last]);
+        }
+    }
+
+    #[test]
+    fn the_current_tab_stands_out_and_missing_screens_are_dimmed() {
+        let mut app = App::new();
+        press(&mut app, '2');
+        let buffer = render_buffer(&app, 80, 24);
+        let style_at = |word: &str| {
+            let line = &render(&app, 80, 24)[0];
+            buffer[(line.find(word).unwrap() as u16, 0)].style()
+        };
+        assert_eq!(
+            style_at("Live").add_modifier,
+            theme::TAB_CURRENT.add_modifier
+        );
+        assert!(style_at("Devices").add_modifier.is_empty());
+        assert_eq!(style_at("Test").fg, theme::DIMMED.fg);
+    }
+
+    #[test]
+    fn help_covers_the_screen_completely() {
+        let mut app = App::new();
+        press(&mut app, '?');
+        for (width, height) in [(80, 24), (60, 16)] {
+            let text = render(&app, width, height).join("\n");
+            for (_, key, what) in KEYS {
+                assert!(text.contains(&format!("{key:<9}{what}")), "{key}:\n{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_small_window_says_so() {
+        for (width, height) in [(59, 15), (59, 40), (200, 15)] {
+            let lines = render(&App::new(), width, height);
+            assert_eq!(lines[0], "Make the window larger (60×16 or more)");
+            assert!(lines[1..].iter().all(String::is_empty));
+        }
+    }
+
+    #[test]
+    fn no_size_panics() {
+        let mut app = App::new();
+        app.message = Some("x".repeat(300));
+        for help in [false, true] {
+            app.show_help = help;
+            for screen in [Screen::Devices, Screen::Live] {
+                app.screen = screen;
+                for width in (1..=64).chain([80, 300]) {
+                    for height in (1..=20).chain([60]) {
+                        render_buffer(&app, width, height);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn clipping_counts_cells_not_characters() {
+        assert_eq!(clip("Microphone", 10), "Microphone");
+        assert_eq!(clip("Microphone", 5), "Micr…");
+        assert_eq!(clip("マイクロホン", 5), "マイ…");
+        assert_eq!(clip("マイクロホン", 6), "マイ…");
+        assert_eq!(clip("Microphone", 1), "…");
+        assert_eq!(clip("Microphone", 0), "");
+    }
+}
