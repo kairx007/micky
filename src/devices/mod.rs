@@ -1,26 +1,40 @@
-//! Finding microphones.
+//! Finding and opening microphones.
 
 mod transport;
 
-use cpal::traits::{DeviceTrait, HostTrait};
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
+use crate::capture::MicCapture;
+use crate::capture::ring::capture_ring;
 use crate::error::{MickyError, Result};
+use crate::permission;
 use crate::types::{MicId, MicInfo};
+
+/// What `AudioBackend::list` found.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DeviceList {
+    /// Every input, virtual ones included, in display order.
+    pub mics: Vec<MicInfo>,
+    /// One message per device left out because it could not describe itself. Returned rather than
+    /// printed, because stderr would write over the full-screen app.
+    pub skipped: Vec<String>,
+}
 
 /// Where mics come from, so tests can run without hardware.
 pub trait AudioBackend: Send {
-    /// Every input, virtual ones included, in display order.
-    fn list(&self) -> Result<Vec<MicInfo>>;
+    fn list(&self) -> Result<DeviceList>;
+    /// The mic is running when this returns.
+    fn open(&self, mic: &MicInfo) -> Result<MicCapture>;
 }
 
 /// The real devices of this Mac.
 pub struct CpalBackend;
 
 impl AudioBackend for CpalBackend {
-    fn list(&self) -> Result<Vec<MicInfo>> {
+    fn list(&self) -> Result<DeviceList> {
         let host = cpal::default_host();
         let default_id = host.default_input_device().and_then(|d| d.id().ok());
-        let mut mics = Vec::new();
+        let (mut mics, mut skipped) = (Vec::new(), Vec::new());
         for device in host.devices()? {
             match describe(&device, default_id.as_ref()) {
                 Ok(Some(mic)) => mics.push(mic),
@@ -29,13 +43,43 @@ impl AudioBackend for CpalBackend {
                     let name = device
                         .description()
                         .map_or_else(|_| "an audio device".into(), |d| d.name().to_owned());
-                    eprintln!("micky: skipping {name}: {e}");
+                    skipped.push(format!("skipping {name}: {e}"));
                 }
             }
         }
         sort(&mut mics);
-        Ok(mics)
+        Ok(DeviceList { mics, skipped })
     }
+
+    fn open(&self, mic: &MicInfo) -> Result<MicCapture> {
+        permission::check(permission::status())?;
+        open_device(mic).map_err(|e| MickyError::audio(Some(mic.name.clone()), e))
+    }
+}
+
+fn open_device(mic: &MicInfo) -> std::result::Result<MicCapture, cpal::Error> {
+    let device = cpal::default_host()
+        .device_by_id(&mic.id.0.parse()?)
+        .ok_or(cpal::ErrorKind::DeviceNotAvailable)?;
+    // Always the current format: asking for another rate would change the device for every app.
+    let config = device.default_input_config()?.config();
+    let (mut sink, source) = capture_ring(config.channels, config.sample_rate);
+    let status = sink.status();
+    let stream = device.build_input_stream(
+        config,
+        move |data: &[f32], info: &cpal::InputCallbackInfo| {
+            sink.write(data, info.timestamp().capture.as_nanos() as u64);
+        },
+        move |e| status.on_error(e.kind()),
+        None,
+    )?;
+    stream.play()?;
+    let mic = MicInfo {
+        sample_rate: config.sample_rate,
+        channels: config.channels,
+        ..mic.clone()
+    };
+    Ok(MicCapture::new(mic, source, stream))
 }
 
 /// `None` for a device that cannot record, such as speakers.
@@ -219,7 +263,7 @@ pub(crate) mod tests {
     /// Runs anywhere: a machine without a mic gives an empty list, not an error.
     #[test]
     fn listing_real_devices_works_with_or_without_mics() {
-        let mics = CpalBackend.list().unwrap();
+        let mics = CpalBackend.list().unwrap().mics;
         for mic in &mics {
             assert!(mic.channels > 0 && mic.sample_rate > 0, "{mic:?}");
             assert_eq!(find_mic(&mics, &mic.id.0).unwrap(), *mic);

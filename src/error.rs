@@ -53,11 +53,7 @@ impl fmt::Display for MickyError {
                 source,
             } => write!(f, "{mic}: {source}"),
             MickyError::Audio { mic: None, source } => write!(f, "audio error: {source}"),
-            MickyError::PermissionDenied => f.write_str(
-                "macOS is not allowing microphone access. Open System Settings > Privacy & \
-                 Security > Microphone, turn on your terminal app (or the app that started \
-                 herdr), then restart it.",
-            ),
+            MickyError::PermissionDenied => f.write_str(crate::permission::DENIED_MESSAGE),
             MickyError::NoMics => f.write_str("no usable microphone found"),
             MickyError::MicNotFound(query) => {
                 write!(f, "no microphone matches \"{query}\"; see `micky list`")

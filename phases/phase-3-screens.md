@@ -43,7 +43,7 @@ impl Engine {
     pub fn try_events(&self) -> Vec<EngineEvent>;
 }                                                    // Drop sends Quit and joins
 ```
-The thread waits on `recv_timeout(20 ms)`, handles any command, then calls `step`. `Live` goes out on every second step (25 per second). Monitoring uses `MultiRecorder::keep_audio(false)` so memory does not grow. `Refresh` never interrupts monitoring. `zero_cause` is filled after 1 s of nothing but exact zeros and clears on the first non-zero sample.
+The thread waits on `recv_timeout(20 ms)`, handles any command, then calls `step`. `Live` goes out on every second step (25 per second). Monitoring uses `MultiRecorder::keep_audio(false)` so memory does not grow. `Refresh` never interrupts monitoring. `AudioBackend::list()` returns its skipped-device warnings in `DeviceList::skipped` instead of printing them, because stderr would write over the full-screen app; show them as `App::message`, never on stderr. `zero_cause` is filled after 1 s of nothing but exact zeros and clears on the first non-zero sample.
 
 ### App
 ```rust
