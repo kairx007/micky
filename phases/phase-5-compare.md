@@ -119,12 +119,13 @@ Files: `src/align.rs`, `src/playback.rs`, `src/guided.rs`, `src/tui/screens/list
 pub struct SessionSummary { pub id: String, pub created_unix: i64, pub mic_names: Vec<String>,
     pub pick_name: Option<String>, pub top_score: Option<f32>, pub bytes: u64 }
 pub fn save(root: &Path, s: &SessionRecord) -> Result<()>;           // temp file, then rename
-pub fn list(root: &Path) -> Result<Vec<SessionSummary>>;             // newest first
+pub struct Listing { pub sessions: Vec<SessionSummary>, pub skipped: usize }   // newest first
+pub fn list(root: &Path) -> Result<Listing>;
 pub fn load(root: &Path, id: &str) -> Result<SessionRecord>;
 pub fn delete(root: &Path, id: &str) -> Result<()>;
 pub fn latest_tuning(root: &Path, mic: &MicId) -> Option<MicTuning>; // for `micky record`, Phase 6
 ```
-The screen lists date (local time), mics, pick, score and size on disk. `Enter` opens Compare, `d` then `y` deletes. Folders with a missing, unreadable or newer-schema `session.json` are skipped and counted in the footer; they are never deleted automatically. `delete` accepts only ids made of digits and `-`, and refuses anything that is not a real directory directly inside `sessions/`, so a symlink or `..` cannot lead elsewhere. If audio files are missing, Compare still works and Listen says so.
+The screen lists date (local time), mics, pick, score and size on disk. `Enter` opens Compare, `d` then `y` deletes. Folders with a missing, unreadable or newer-schema `session.json` are skipped and counted at the bottom of the screen; they are never deleted automatically. The folder name is the id, even if `session.json` says otherwise, so a copied folder is a session of its own. `load` follows the same id rules as `delete`. `delete` accepts only ids made of digits and `-`, and refuses anything that is not a real directory directly inside `sessions/`, so a symlink or `..` cannot lead elsewhere. Only the key right after `d` can confirm. `latest_tuning` passes over tests in which the mic heard no voice, because there was nothing to tune for. If audio files are missing, Compare still works and Listen says so.
 
 Files: `src/history.rs`, `src/tui/screens/history.rs`, `src/tui/app.rs`
 

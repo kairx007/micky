@@ -6,8 +6,10 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::engine::{EngineCmd, EngineEvent, LIVE_PER_SEC, LiveReading};
 use crate::guided::TestProgress;
+use crate::history::Listing;
 use crate::tui::screens::compare::ranked_positions;
 use crate::tui::screens::devices::{DevicesState, MAX_SELECTED};
+use crate::tui::screens::history::HistoryState;
 use crate::tui::screens::listen::{ListenState, ListenStatus, Playable};
 use crate::tui::sound::PlayerCmd;
 use crate::types::{MicInfo, PermissionStatus, Preset, SessionRecord};
@@ -53,10 +55,6 @@ impl Screen {
             Screen::History => "History",
         }
     }
-
-    pub fn is_available(self) -> bool {
-        self != Screen::History
-    }
 }
 
 /// Every key: the screen it works on (all if `None`), its label and what it does. The footer and
@@ -83,6 +81,9 @@ pub const KEYS: &[(Option<Screen>, &str, &str)] = &[
     (Some(Screen::Listen), "Space", "Play/pause"),
     (Some(Screen::Listen), "← →", "Skip 2 s"),
     (Some(Screen::Listen), "b", "Blind test"),
+    (Some(Screen::History), "↑↓ kj", "Move"),
+    (Some(Screen::History), "Enter", "Compare"),
+    (Some(Screen::History), "d y", "Delete"),
 ];
 
 #[derive(Clone, Debug, PartialEq)]
@@ -94,6 +95,12 @@ pub enum Action {
     Load(Box<SessionRecord>),
     CloseSound,
     Player(PlayerCmd),
+    /// Answered by `App::on_history`.
+    ListSessions,
+    /// Answered by `App::on_session`.
+    OpenSession(String),
+    /// Answered by `App::on_history`.
+    DeleteSession(String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -119,6 +126,7 @@ pub struct App {
     /// Position of the chosen mic in the order on screen.
     pub compare_cursor: usize,
     pub listen: ListenState,
+    pub history: HistoryState,
     /// Shown above the footer until the next key.
     pub message: Option<String>,
     /// `Stop` and `CancelTest` commands not yet answered. While there are any, what else arrives
@@ -146,6 +154,7 @@ impl App {
             session: None,
             compare_cursor: 0,
             listen: ListenState::default(),
+            history: HistoryState::default(),
             message: None,
             pending_stops: 0,
         }
@@ -162,6 +171,8 @@ impl App {
             return vec![];
         }
         self.message = None;
+        // Only the very next key can confirm.
+        let is_confirming = std::mem::take(&mut self.history.is_confirming);
         match key.code {
             KeyCode::Char('q') => return vec![Action::Quit],
             KeyCode::Char('?') => self.show_help = !self.show_help,
@@ -176,6 +187,7 @@ impl App {
             KeyCode::Char('1'..='6') if self.is_testing() => {
                 self.message = Some("Press Esc to cancel the test first".into());
             }
+            KeyCode::Esc if is_confirming => {}
             KeyCode::Esc => return self.go_to(Screen::Devices),
             KeyCode::Char(c @ '1'..='6') => {
                 return self.go_to(Screen::ALL[c as usize - '1' as usize]);
@@ -186,7 +198,8 @@ impl App {
                     Screen::Test => self.on_test_key(code),
                     Screen::Compare => self.on_compare_key(code),
                     Screen::Listen => self.on_listen_key(code),
-                    _ => vec![],
+                    Screen::History => self.on_history_key(code, is_confirming),
+                    Screen::Live => vec![],
                 };
             }
         }
@@ -281,6 +294,49 @@ impl App {
         }
     }
 
+    fn on_history_key(&mut self, code: KeyCode, is_confirming: bool) -> Vec<Action> {
+        let Some(chosen) = self.history.chosen().map(|s| s.id.clone()) else {
+            return vec![];
+        };
+        if is_confirming {
+            if code != KeyCode::Char('y') {
+                return vec![];
+            }
+            // Its recordings are gone, so there is nothing left to listen to.
+            self.session.take_if(|s| s.id == chosen);
+            return vec![Action::DeleteSession(chosen)];
+        }
+        match code {
+            KeyCode::Up | KeyCode::Char('k') => self.history.move_cursor(false),
+            KeyCode::Down | KeyCode::Char('j') => self.history.move_cursor(true),
+            KeyCode::Enter => return vec![Action::OpenSession(chosen)],
+            KeyCode::Char('d') => self.history.is_confirming = true,
+            _ => {}
+        }
+        vec![]
+    }
+
+    pub fn on_history(&mut self, result: Result<Listing, String>) {
+        match result {
+            Ok(listing) => self.history.set_listing(listing),
+            Err(message) => {
+                self.history.set_listing(Listing::default());
+                self.add_message(&message);
+            }
+        }
+    }
+
+    pub fn on_session(&mut self, result: Result<SessionRecord, String>) {
+        match result {
+            Ok(session) => {
+                self.session = Some(session);
+                self.compare_cursor = 0;
+                self.screen = Screen::Compare;
+            }
+            Err(message) => self.add_message(&message),
+        }
+    }
+
     /// Starts loading once all mics are closed.
     fn load_if_possible(&mut self) -> Vec<Action> {
         match &self.session {
@@ -335,10 +391,6 @@ impl App {
     }
 
     fn go_to(&mut self, screen: Screen) -> Vec<Action> {
-        if !screen.is_available() {
-            self.message = Some("Not available yet".into());
-            return vec![];
-        }
         if screen == self.screen {
             return vec![];
         }
@@ -360,6 +412,9 @@ impl App {
         if screen == Screen::Listen && self.session.is_some() {
             self.listen.status = ListenStatus::WaitingForMics;
             actions.extend(self.load_if_possible());
+        }
+        if screen == Screen::History {
+            actions.push(Action::ListSessions);
         }
         actions
     }
@@ -449,6 +504,7 @@ pub(crate) mod tests {
     use crate::playback::Version;
     use crate::tui::screens::compare::tests::{comparing, result, session};
     use crate::tui::screens::devices::tests::desk;
+    use crate::tui::screens::history::tests::with_history;
     use crate::tui::screens::listen::tests::listening;
     use crate::types::Transport;
 
@@ -488,6 +544,10 @@ pub(crate) mod tests {
                     check_listen_key(label);
                     continue;
                 }
+                Some(Screen::History) => {
+                    check_history_key(label);
+                    continue;
+                }
                 _ => {}
             }
             match *label {
@@ -516,9 +576,8 @@ pub(crate) mod tests {
                     press(&mut app, '5');
                     assert_eq!(app.screen, Screen::Listen);
                     press(&mut app, '1');
-                    assert_eq!(press(&mut app, '6'), []);
-                    assert_eq!(app.screen, Screen::Devices);
-                    assert_eq!(app.message.as_deref(), Some("Not available yet"));
+                    assert_eq!(press(&mut app, '6'), [Action::ListSessions]);
+                    assert_eq!(app.screen, Screen::History);
                 }
                 "Esc" => {
                     press(&mut app, '2');
@@ -686,6 +745,84 @@ pub(crate) mod tests {
                 assert!(!app.listen.is_blind);
             }
             other => panic!("no test for {other}"),
+        }
+    }
+
+    fn check_history_key(label: &str) {
+        let mut app = with_history(3);
+        let id = |app: &App| app.history.chosen().unwrap().id.clone();
+        let first = id(&app);
+        match label {
+            "↑↓ kj" => {
+                for (down, up) in [
+                    (KeyCode::Down, KeyCode::Up),
+                    (KeyCode::Char('j'), KeyCode::Char('k')),
+                ] {
+                    app.on_key(key(down));
+                    assert_eq!(app.history.cursor, 1);
+                    app.on_key(key(up));
+                    app.on_key(key(up));
+                    assert_eq!(app.history.cursor, 0);
+                }
+            }
+            "Enter" => {
+                assert_eq!(
+                    app.on_key(key(KeyCode::Enter)),
+                    [Action::OpenSession(first)]
+                );
+                app.compare_cursor = 2;
+                let session = session(vec![result("mac", -25.0, -60.0, false)]);
+                app.on_session(Ok(session.clone()));
+                assert_eq!((app.screen, app.compare_cursor), (Screen::Compare, 0));
+                assert_eq!(app.session, Some(session));
+            }
+            "d y" => {
+                assert_eq!(press(&mut app, 'y'), []);
+                // Every other key keeps it, and a later y does nothing.
+                for code in [
+                    KeyCode::Char('d'),
+                    KeyCode::Esc,
+                    KeyCode::Enter,
+                    KeyCode::Down,
+                ] {
+                    press(&mut app, 'd');
+                    assert!(app.history.is_confirming);
+                    assert_eq!(app.on_key(key(code)), []);
+                    assert_eq!((app.screen, id(&app)), (Screen::History, first.clone()));
+                    assert_eq!(press(&mut app, 'y'), []);
+                }
+                press(&mut app, 'd');
+                assert_eq!(press(&mut app, 'y'), [Action::DeleteSession(first)]);
+            }
+            other => panic!("no test for {other}"),
+        }
+    }
+
+    #[test]
+    fn a_deleted_session_is_not_shown_any_more() {
+        let mut app = with_history(2);
+        let mut shown = session(vec![result("mac", -25.0, -60.0, false)]);
+        app.session = Some(shown.clone());
+        press(&mut app, 'd');
+        press(&mut app, 'y');
+        assert!(app.session.is_some(), "another one");
+        shown.id = app.history.chosen().unwrap().id.clone();
+        app.session = Some(shown);
+        press(&mut app, 'd');
+        press(&mut app, 'y');
+        assert_eq!(app.session, None);
+    }
+
+    #[test]
+    fn problems_with_saved_sessions_are_shown() {
+        let mut app = with_history(2);
+        app.on_session(Err("cannot read it".into()));
+        assert_eq!(app.screen, Screen::History);
+        app.on_history(Err("no access".into()));
+        assert_eq!(app.message.as_deref(), Some("cannot read it | no access"));
+        assert!(app.history.chosen().is_none());
+        for code in [KeyCode::Enter, KeyCode::Char('d'), KeyCode::Char('y')] {
+            assert_eq!(app.on_key(key(code)), []);
         }
     }
 

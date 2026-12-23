@@ -6,6 +6,7 @@ pub mod sound;
 pub mod theme;
 pub mod widgets;
 
+use std::path::Path;
 use std::time::Duration;
 
 use ratatui::Frame;
@@ -17,6 +18,7 @@ use ratatui::widgets::{Paragraph, Wrap};
 use crate::devices::AudioBackend;
 use crate::engine::{self, Engine, EngineCmd};
 use crate::error::{MickyError, Result};
+use crate::{history, paths};
 use app::{Action, App, KEYS, Screen};
 use sound::Sound;
 
@@ -55,12 +57,12 @@ pub fn run(backend: Box<dyn AudioBackend>) -> Result<()> {
     loop {
         for event in engine.try_events() {
             let actions = app.on_event(event);
-            if perform(actions, &engine, &mut sound) {
+            if perform(actions, &mut app, &engine, &mut sound) {
                 return Ok(());
             }
         }
         let actions = sound.update(&mut app);
-        perform(actions, &engine, &mut sound);
+        perform(actions, &mut app, &engine, &mut sound);
         if let Some(why) = engine.failure() {
             let message = format!("the audio engine stopped working: {why}");
             return Err(MickyError::Other(message));
@@ -72,16 +74,18 @@ pub fn run(backend: Box<dyn AudioBackend>) -> Result<()> {
             wait = Duration::ZERO;
             if let Event::Key(key) = event::read()?
                 && key.is_press()
-                && perform(app.on_key(key), &engine, &mut sound)
             {
-                return Ok(());
+                let actions = app.on_key(key);
+                if perform(actions, &mut app, &engine, &mut sound) {
+                    return Ok(());
+                }
             }
         }
     }
 }
 
 /// Returns true when it is time to quit.
-fn perform(actions: Vec<Action>, engine: &Engine, sound: &mut Sound) -> bool {
+fn perform(actions: Vec<Action>, app: &mut App, engine: &Engine, sound: &mut Sound) -> bool {
     for action in actions {
         match action {
             Action::None => {}
@@ -90,9 +94,25 @@ fn perform(actions: Vec<Action>, engine: &Engine, sound: &mut Sound) -> bool {
             Action::Load(session) => sound.load(*session),
             Action::CloseSound => sound.close(),
             Action::Player(cmd) => sound.control(cmd),
+            Action::ListSessions => app.on_history(with_data_dir(history::list)),
+            Action::OpenSession(id) => {
+                app.on_session(with_data_dir(|root| history::load(root, &id)));
+            }
+            Action::DeleteSession(id) => {
+                if let Err(message) = with_data_dir(|root| history::delete(root, &id)) {
+                    app.message = Some(message);
+                }
+                app.on_history(with_data_dir(history::list));
+            }
         }
     }
     false
+}
+
+/// Small files only, so there is no need for another thread.
+fn with_data_dir<T>(action: impl FnOnce(&Path) -> Result<T>) -> std::result::Result<T, String> {
+    let done = paths::data_dir().and_then(|root| action(&root));
+    done.map_err(|e| e.to_string())
 }
 
 /// Pure: the same app always gives the same cells.
@@ -128,7 +148,8 @@ fn draw_body(app: &App, frame: &mut Frame, area: Rect) {
         Screen::Compare => screens::compare::draw(app, frame, area),
         Screen::Listen => screens::listen::draw(app, frame, area),
         Screen::Test => screens::test::draw(app, frame, area),
-        _ => screens::devices::draw(app, frame, area),
+        Screen::History => screens::history::draw(app, frame, area),
+        Screen::Devices => screens::devices::draw(app, frame, area),
     }
 }
 
@@ -137,8 +158,7 @@ fn header_line(app: &App) -> Line<'static> {
     for (i, screen) in Screen::ALL.into_iter().enumerate() {
         let style = match screen {
             s if s == app.screen => theme::TAB_CURRENT,
-            s if s.is_available() => theme::TAB,
-            _ => theme::DIMMED,
+            _ => theme::TAB,
         };
         spans.push(Span::styled(
             format!(" {} {} ", i + 1, screen.name()),
@@ -232,7 +252,7 @@ pub(crate) mod tests {
     fn header_message_and_footer_are_in_place() {
         for (width, height) in [(80, 24), (120, 40), (60, 16)] {
             let mut app = ready();
-            press(&mut app, '6');
+            app.message = Some("A message".into());
             let lines = render(&app, width, height);
             assert_eq!(
                 lines[0],
@@ -242,13 +262,13 @@ pub(crate) mod tests {
                     .trim_end()
             );
             let last = lines.len() - 1;
-            assert_eq!(lines[last - 1], "Not available yet");
+            assert_eq!(lines[last - 1], "A message");
             assert!(lines[last].starts_with("? Help  q Quit"), "{}", lines[last]);
         }
     }
 
     #[test]
-    fn the_current_tab_stands_out_and_missing_screens_are_dimmed() {
+    fn the_current_tab_stands_out() {
         let mut app = ready();
         press(&mut app, '2');
         let buffer = render_buffer(&app, 80, 24);
@@ -261,7 +281,6 @@ pub(crate) mod tests {
             theme::TAB_CURRENT.add_modifier
         );
         assert!(style_at("Devices").add_modifier.is_empty());
-        assert_eq!(style_at("History").fg, theme::DIMMED.fg);
     }
 
     #[test]
