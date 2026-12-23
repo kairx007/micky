@@ -1,7 +1,9 @@
 //! Cleans up a voice. Works on copies: originals are never changed.
 
+pub mod denoise;
 pub mod dynamics;
 pub mod filters;
+pub mod resample;
 
 /// Every stage runs at this rate, in mono.
 pub const CHAIN_RATE: u32 = 48_000;

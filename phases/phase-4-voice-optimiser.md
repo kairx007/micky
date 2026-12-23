@@ -80,9 +80,9 @@ impl StreamResampler {
 }
 pub fn resample_all(x: &[f32], from: u32, to: u32) -> Result<Vec<f32>>;
 ```
-**nnnoiseless.** `DenoiseState::new()` returns a `Box`. `process_frame(&mut out, &input) -> f32` needs exactly `DenoiseState::FRAME_SIZE` = 480 samples at 48 kHz, scaled to the **i16 range**: multiply by 32768 going in and divide coming out. Output is one frame (480 samples) late, and the first output frame is a fade-in to throw away. FIFO buffering for arbitrary block sizes adds another 480, so `latency()` is 960. Delay the dry signal to match before mixing, or the mix sounds hollow. The returned voice probability is not used.
+**nnnoiseless.** `DenoiseState::new()` returns a `Box`. `process_frame(&mut out, &input) -> f32` needs exactly `DenoiseState::FRAME_SIZE` = 480 samples at 48 kHz, scaled to the **i16 range**: multiply by 32768 going in and divide coming out. Output is one frame (480 samples) late, and the first output frame is a fade-in to throw away. FIFO buffering for arbitrary block sizes adds another 480, so `latency()` is 960. The model has a high-pass of its own, whose phase lead moves 120 Hz by 17 samples but 1 kHz and up by less than one, so measure the delay on sample-to-sample differences. Delay the dry signal to match before mixing, or the mix sounds hollow. The returned voice probability is not used.
 
-**rubato 5.** `Fft::<f32>::new(from, to, 1024, 1, FixedSync::Input)`. Streaming uses `process_into_buffer` with `rubato::audioadapter_buffers::direct::InterleavedSlice::new(&buf, 1, frames)` (and `new_mut`), taking `input_frames_next()` frames each time. Drop the first `output_delay()` output frames. For the tail, pass `Indexing::new().partial_len(n)`, then partial length 0 until the expected length is out. `resample_all` uses `process_all(&input, len, None)`, which trims the delay itself, then `take_data()`. Equal rates bypass rubato.
+**rubato 5.** `Fft::<f32>::new(from, to, 1024, 1, FixedSync::Input)`. Streaming uses `process_into_buffer` with `rubato::audioadapter_buffers::direct::InterleavedSlice::new(&buf, 1, frames)` (and `new_mut`), taking `input_frames_next()` frames each time. Drop the first `output_delay()` output frames. For the tail, pass `Indexing::new().partial_len(n)`, then partial length 0 until the expected length is out. `resample_all` uses `process_all(&input, len, None)`, which trims the delay itself, then `take_data()`. It rounds the length up, so cut it to the rounded length. Equal rates bypass rubato.
 
 Files: `src/optimiser/{denoise,resample}.rs`
 
@@ -92,7 +92,7 @@ Files: `src/optimiser/{denoise,resample}.rs`
 - [ ] Streaming and `resample_all` agree within -80 dB
 - [ ] Silence in gives silence out, with no NaN
 
-`synth::speech_like` is shaped noise, which RNNoise may treat as noise. If so, test the speech half with a harmonic voice-like tone (120 Hz with 20 harmonics and the same bursts) added to `synth.rs`; do not commit a recorded voice.
+`synth::speech_like` is shaped noise, so the speech half is tested with `synth::voice_like`, a harmonic tone (120 Hz with 20 harmonics and the same bursts). Do not commit a recorded voice.
 
 ## Issue: Presets and per-mic tuning
 ```rust
