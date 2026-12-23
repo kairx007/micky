@@ -67,6 +67,18 @@ impl WavStream {
         Ok(())
     }
 
+    /// Writes to an existing file that is open for reading only, so it fails at the first full
+    /// second of audio.
+    #[cfg(test)]
+    pub fn broken(any_file: &Path, rate: u32) -> Self {
+        let file = BufWriter::new(File::open(any_file).unwrap());
+        WavStream {
+            writer: WavWriter::new(file, spec(rate)).unwrap(),
+            rate,
+            unflushed: 0,
+        }
+    }
+
     /// Dropping the stream also completes the file, but hides any error.
     pub fn finalize(self) -> Result<()> {
         Ok(self.writer.finalize()?)

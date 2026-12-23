@@ -196,6 +196,8 @@ impl App {
             EngineEvent::MicFailed { message, .. } | EngineEvent::Error(message) => {
                 self.add_message(&message);
             }
+            // No screen starts takes yet.
+            EngineEvent::TakeStarted | EngineEvent::TakeFinished(_) => {}
             EngineEvent::Stopped if self.pending_stops > 0 => self.pending_stops -= 1,
             EngineEvent::Stopped => {
                 // Not asked for, so no mic could be opened.
