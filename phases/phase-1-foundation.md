@@ -142,6 +142,8 @@ pub struct MicCapture { pub mic: MicInfo, pub source: CaptureSource, _guard: Box
 ```
 **Callback.** `build_input_stream::<f32, _, _>` with `default_input_config()?.config()`. `write` averages each frame into the ring through `write_chunk_uninit(n)` and `fill_from_iter`, then pushes one `TimeMark`. Audio goes first and the mark last, so a visible mark means its audio is readable. If either ring lacks room, drop the whole block, add to an atomic `dropped` and still advance `frame`. No allocation, lock, I/O or logging. The error callback only stores to atomics.
 
+**Lost audio at a cold start (measured on the MacBook Air mic).** When the mic has not been used for a while (15 s idle is not enough), its stream delivers one 512-frame block, then 18 to 26 ms are really missing, and the next blocks follow without a gap. The timestamps show the gap and `Xrun` arrives at the same moment. Reopening soon after loses nothing, no gap was ever seen later in a stream, and the USB mic has shown none. `dropped_frames` does not count it, because the audio never reaches the callback. No workaround: only the first block (11 ms) ends up out of place, `fit_clock` follows the blocks after the gap, and the guided test's countdown covers it.
+
 **Drain.** For each mark: if `mark.frame` is ahead of the frames output so far, insert that many zeros first, then pop `len` samples. Gaps therefore never shift later audio.
 
 **Permission.** `permission::status()` calls `AVCaptureDevice::authorizationStatusForMediaType(AVMediaTypeAudio)`. `Denied` or `Restricted`: fail with `PermissionDenied` before opening. `NotDetermined`: opening the stream makes macOS ask; wait up to 30 s for non-zero audio. Do not call `requestAccess`: it can abort when the hosting app has no mic usage text.

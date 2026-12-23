@@ -9,6 +9,8 @@ pub const TAB_CURRENT: Style = Style::new().add_modifier(Modifier::REVERSED);
 pub const DIMMED: Style = Style::new().fg(Color::DarkGray);
 pub const KEY: Style = Style::new().fg(Color::Cyan);
 pub const TITLE: Style = Style::new().add_modifier(Modifier::BOLD);
+pub const CURSOR: Style = Style::new().add_modifier(Modifier::REVERSED);
+pub const PROBLEM: Style = Style::new().fg(Color::Red);
 pub const MESSAGE: Style = Style::new().fg(Color::Yellow);
 
 pub const ELLIPSIS: char = '…';

@@ -3,7 +3,8 @@
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::engine::{EngineCmd, EngineEvent, LiveReading};
-use crate::types::MicInfo;
+use crate::tui::screens::devices::{DevicesState, MAX_SELECTED};
+use crate::types::PermissionStatus;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Screen {
@@ -50,6 +51,11 @@ pub const KEYS: &[(Option<Screen>, &str, &str)] = &[
     (None, "1-6", "Switch screen"),
     (None, "Esc", "Close help or go back to Devices"),
     (None, "Ctrl-C", "Quit"),
+    (Some(Screen::Devices), "↑↓ kj", "Move"),
+    (Some(Screen::Devices), "Space", "Select"),
+    (Some(Screen::Devices), "Enter", "Live"),
+    (Some(Screen::Devices), "v", "Virtual mics"),
+    (Some(Screen::Devices), "r", "Refresh"),
 ];
 
 #[derive(Clone, Debug, PartialEq)]
@@ -62,7 +68,8 @@ pub enum Action {
 pub struct App {
     pub screen: Screen,
     pub show_help: bool,
-    pub mics: Vec<MicInfo>,
+    pub permission: PermissionStatus,
+    pub devices: DevicesState,
     pub live: Vec<LiveReading>,
     /// Shown above the footer until the next key.
     pub message: Option<String>,
@@ -81,7 +88,8 @@ impl App {
         App {
             screen: Screen::Devices,
             show_help: false,
-            mics: Vec::new(),
+            permission: PermissionStatus::Unknown,
+            devices: DevicesState::default(),
             live: Vec::new(),
             message: None,
             pending_stops: 0,
@@ -109,6 +117,24 @@ impl App {
             KeyCode::Char(c @ '1'..='6') => {
                 return self.go_to(Screen::ALL[c as usize - '1' as usize]);
             }
+            _ if self.screen == Screen::Devices => return self.on_devices_key(key.code),
+            _ => {}
+        }
+        vec![]
+    }
+
+    fn on_devices_key(&mut self, code: KeyCode) -> Vec<Action> {
+        match code {
+            KeyCode::Up | KeyCode::Char('k') => self.devices.move_cursor(false),
+            KeyCode::Down | KeyCode::Char('j') => self.devices.move_cursor(true),
+            KeyCode::Char(' ') => {
+                if !self.devices.toggle_selected() {
+                    self.message = Some(format!("At most {MAX_SELECTED} mics can be selected"));
+                }
+            }
+            KeyCode::Enter => return self.go_to(Screen::Live),
+            KeyCode::Char('v') => self.devices.toggle_virtual(),
+            KeyCode::Char('r') => return vec![Action::Send(EngineCmd::Refresh)],
             _ => {}
         }
         vec![]
@@ -122,6 +148,15 @@ impl App {
         if screen == self.screen {
             return vec![];
         }
+        if screen == Screen::Live {
+            let mics = self.devices.chosen();
+            if mics.is_empty() {
+                self.message = Some("There is no mic to listen to".into());
+                return vec![];
+            }
+            self.screen = screen;
+            return vec![Action::Send(EngineCmd::Monitor(mics))];
+        }
         let left = std::mem::replace(&mut self.screen, screen);
         if left == Screen::Live {
             self.live.clear();
@@ -133,8 +168,8 @@ impl App {
 
     pub fn on_event(&mut self, event: EngineEvent) -> Vec<Action> {
         match event {
-            EngineEvent::Permission(_) => {}
-            EngineEvent::Devices(mics) => self.mics = mics,
+            EngineEvent::Permission(status) => self.permission = status,
+            EngineEvent::Devices(mics) => self.devices.set_mics(mics),
             EngineEvent::Live(readings) => {
                 if self.screen == Screen::Live && self.pending_stops == 0 {
                     self.live = readings;
@@ -167,6 +202,7 @@ impl App {
 pub(crate) mod tests {
     use super::*;
     use crate::devices::tests::mic;
+    use crate::tui::screens::devices::tests::desk;
     use crate::types::Transport;
 
     pub(crate) fn key(code: KeyCode) -> KeyEvent {
@@ -177,6 +213,13 @@ pub(crate) mod tests {
         app.on_key(key(KeyCode::Char(c)))
     }
 
+    /// An app that has the usual mics.
+    pub(crate) fn ready() -> App {
+        let mut app = App::new();
+        app.on_event(EngineEvent::Devices(desk()));
+        app
+    }
+
     fn stop() -> Vec<Action> {
         vec![Action::Send(EngineCmd::Stop)]
     }
@@ -184,7 +227,7 @@ pub(crate) mod tests {
     #[test]
     fn every_key_in_the_table_works() {
         for (_, label, _) in KEYS {
-            let mut app = App::new();
+            let mut app = ready();
             match *label {
                 "?" => {
                     press(&mut app, '?');
@@ -219,6 +262,41 @@ pub(crate) mod tests {
                     assert_eq!(app.on_key(key(KeyCode::Esc)), stop());
                     assert_eq!(app.screen, Screen::Devices);
                 }
+                "↑↓ kj" => {
+                    for (down, up) in [
+                        (KeyCode::Down, KeyCode::Up),
+                        (KeyCode::Char('j'), KeyCode::Char('k')),
+                    ] {
+                        app.on_key(key(down));
+                        press(&mut app, ' ');
+                        press(&mut app, ' ');
+                        app.on_key(key(up));
+                    }
+                    app.on_key(key(KeyCode::Down));
+                    press(&mut app, ' ');
+                    assert_eq!(app.devices.chosen(), desk()[..2]);
+                }
+                "Space" => {
+                    press(&mut app, ' ');
+                    assert!(!app.devices.is_selected(&desk()[0].id));
+                    press(&mut app, ' ');
+                    assert!(app.devices.is_selected(&desk()[0].id));
+                }
+                "Enter" => {
+                    let monitor = Action::Send(EngineCmd::Monitor(desk()[..1].to_vec()));
+                    assert_eq!(app.on_key(key(KeyCode::Enter)), [monitor]);
+                    assert_eq!(app.screen, Screen::Live);
+                }
+                "v" => {
+                    press(&mut app, 'v');
+                    assert_eq!(app.devices.rows(), desk());
+                    press(&mut app, 'v');
+                    assert_eq!(app.devices.rows(), desk()[..2]);
+                }
+                "r" => {
+                    let refresh = Action::Send(EngineCmd::Refresh);
+                    assert_eq!(press(&mut app, 'r'), [refresh]);
+                }
                 other => panic!("no test for {other}"),
             }
         }
@@ -240,6 +318,33 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_fifth_mic_is_refused_with_a_message() {
+        let mut app = App::new();
+        let mics = (0..5).map(|i| mic(&i.to_string(), "Mic", Transport::Usb));
+        app.on_event(EngineEvent::Devices(mics.collect()));
+        for _ in 0..5 {
+            assert_eq!(app.message, None);
+            press(&mut app, ' ');
+            if app.message.is_none() {
+                press(&mut app, 'j');
+            }
+        }
+        assert_eq!(
+            app.message.as_deref(),
+            Some("At most 4 mics can be selected")
+        );
+        assert_eq!(app.devices.chosen().len(), 4);
+    }
+
+    #[test]
+    fn live_needs_a_mic() {
+        let mut app = App::new();
+        assert_eq!(app.on_key(key(KeyCode::Enter)), []);
+        assert_eq!(app.screen, Screen::Devices);
+        assert!(app.message.is_some());
+    }
+
+    #[test]
     fn messages_add_up_and_the_next_key_clears_them() {
         let mut app = App::new();
         let failed = |name: &str| EngineEvent::MicFailed {
@@ -256,7 +361,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_stop_nobody_asked_for_leaves_live() {
-        let mut app = App::new();
+        let mut app = ready();
         press(&mut app, '2');
         app.on_event(EngineEvent::Error("no mic".into()));
         app.on_event(EngineEvent::Stopped);
@@ -266,7 +371,7 @@ pub(crate) mod tests {
 
     #[test]
     fn leaving_live_and_coming_back_quickly_stays_there() {
-        let mut app = App::new();
+        let mut app = ready();
         press(&mut app, '2');
         press(&mut app, '1');
         press(&mut app, '2');

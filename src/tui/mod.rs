@@ -114,11 +114,13 @@ pub fn draw(app: &App, frame: &mut Frame) {
 }
 
 fn draw_body(app: &App, frame: &mut Frame, area: Rect) {
-    let text = match app.screen {
-        Screen::Live => format!("{} inputs open", app.live.len()),
-        _ => format!("{} inputs found", app.mics.len()),
-    };
-    frame.render_widget(Paragraph::new(text), area);
+    match app.screen {
+        Screen::Live => {
+            let text = format!("{} inputs open", app.live.len());
+            frame.render_widget(Paragraph::new(text), area);
+        }
+        _ => screens::devices::draw(app, frame, area),
+    }
 }
 
 fn header_line(app: &App) -> Line<'static> {
@@ -177,10 +179,25 @@ pub fn clip(text: &str, width: usize) -> String {
     clipped
 }
 
+/// Breaks text into lines of at most `width` cells at spaces. Longer words are left whole.
+pub fn wrap(text: &str, width: u16) -> Vec<Line<'static>> {
+    let mut lines: Vec<String> = Vec::new();
+    for word in text.split_whitespace() {
+        match lines.last_mut() {
+            Some(line) if Span::raw(format!("{line} {word}")).width() <= width as usize => {
+                line.push(' ');
+                line.push_str(word);
+            }
+            _ => lines.push(word.into()),
+        }
+    }
+    lines.into_iter().map(Line::from).collect()
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use app::tests::press;
+    use app::tests::{press, ready};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::buffer::Buffer;
@@ -205,7 +222,7 @@ pub(crate) mod tests {
     #[test]
     fn header_message_and_footer_are_in_place() {
         for (width, height) in [(80, 24), (120, 40), (60, 16)] {
-            let mut app = App::new();
+            let mut app = ready();
             press(&mut app, '3');
             let lines = render(&app, width, height);
             assert_eq!(
@@ -223,7 +240,7 @@ pub(crate) mod tests {
 
     #[test]
     fn the_current_tab_stands_out_and_missing_screens_are_dimmed() {
-        let mut app = App::new();
+        let mut app = ready();
         press(&mut app, '2');
         let buffer = render_buffer(&app, 80, 24);
         let style_at = |word: &str| {
@@ -240,7 +257,7 @@ pub(crate) mod tests {
 
     #[test]
     fn help_covers_the_screen_completely() {
-        let mut app = App::new();
+        let mut app = ready();
         press(&mut app, '?');
         for (width, height) in [(80, 24), (60, 16)] {
             let text = render(&app, width, height).join("\n");
@@ -253,7 +270,7 @@ pub(crate) mod tests {
     #[test]
     fn a_small_window_says_so() {
         for (width, height) in [(59, 15), (59, 40), (200, 15)] {
-            let lines = render(&App::new(), width, height);
+            let lines = render(&ready(), width, height);
             assert_eq!(lines[0], "Make the window larger (60×16 or more)");
             assert!(lines[1..].iter().all(String::is_empty));
         }
@@ -261,7 +278,7 @@ pub(crate) mod tests {
 
     #[test]
     fn no_size_panics() {
-        let mut app = App::new();
+        let mut app = ready();
         app.message = Some("x".repeat(300));
         for help in [false, true] {
             app.show_help = help;
@@ -274,6 +291,18 @@ pub(crate) mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn wrapping_keeps_every_word() {
+        let wrapped = |width| -> Vec<String> {
+            let lines = wrap("one two  three four", width);
+            lines.iter().map(Line::to_string).collect()
+        };
+        assert_eq!(wrapped(80), ["one two three four"]);
+        assert_eq!(wrapped(9), ["one two", "three", "four"]);
+        assert_eq!(wrapped(3), ["one", "two", "three", "four"]);
+        assert!(wrap("", 5).is_empty());
     }
 
     #[test]
