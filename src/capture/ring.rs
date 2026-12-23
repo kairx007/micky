@@ -108,16 +108,16 @@ impl CaptureSink {
             len: frames as u32,
             host_ns,
         };
-        self.frame += frames as u64;
 
         let room = match self.marks.slots() {
             0 => None,
             _ => self.audio.write_chunk_uninit(frames).ok(),
         };
         let Some(chunk) = room else {
-            self.status.0.dropped.fetch_add(frames as u64, Relaxed);
+            self.drop_block(frames as u64);
             return;
         };
+        self.frame += frames as u64;
         let scale = 1.0 / self.channels as f32;
         chunk.fill_from_iter(
             interleaved
@@ -126,6 +126,12 @@ impl CaptureSink {
         );
         // Cannot fail: a free slot was seen above and only this end fills them.
         let _ = self.marks.push(mark);
+    }
+
+    /// Counts a block that is lost. The next one written shows the reader where the gap is.
+    pub(crate) fn drop_block(&mut self, frames: u64) {
+        self.frame += frames;
+        self.status.0.dropped.fetch_add(frames, Relaxed);
     }
 
     /// A handle for reporting errors and state from outside the audio callback.
