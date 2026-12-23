@@ -1,15 +1,26 @@
 //! What the app is showing, and how keys and engine events change it. No input or output here.
 
+use std::hash::{BuildHasher, Hasher, RandomState};
+
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::engine::{EngineCmd, EngineEvent, LIVE_PER_SEC, LiveReading};
 use crate::guided::TestProgress;
+use crate::tui::screens::compare::ranked_positions;
 use crate::tui::screens::devices::{DevicesState, MAX_SELECTED};
+use crate::tui::screens::listen::{ListenState, ListenStatus, Playable};
+use crate::tui::sound::PlayerCmd;
 use crate::types::{MicInfo, PermissionStatus, Preset, SessionRecord};
 
 /// A mic below this level for this many `Live` events, which is 5 s, gets a hint.
 const QUIET_DB: f32 = -50.0;
 const QUIET_EVENTS: u32 = 5 * LIVE_PER_SEC;
+const SKIP_SECS: f64 = 2.0;
+
+/// Different every time, which is all a blind test needs.
+fn random() -> u64 {
+    RandomState::new().build_hasher().finish()
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Screen {
@@ -44,7 +55,7 @@ impl Screen {
     }
 
     pub fn is_available(self) -> bool {
-        !matches!(self, Screen::Listen | Screen::History)
+        self != Screen::History
     }
 }
 
@@ -67,6 +78,11 @@ pub const KEYS: &[(Option<Screen>, &str, &str)] = &[
     (Some(Screen::Compare), "← →", "Choose mic"),
     (Some(Screen::Compare), "Enter", "Listen"),
     (Some(Screen::Compare), "t", "Test again"),
+    (Some(Screen::Listen), "↑↓", "Switch mic"),
+    (Some(Screen::Listen), "o", "Original/optimised"),
+    (Some(Screen::Listen), "Space", "Play/pause"),
+    (Some(Screen::Listen), "← →", "Skip 2 s"),
+    (Some(Screen::Listen), "b", "Blind test"),
 ];
 
 #[derive(Clone, Debug, PartialEq)]
@@ -74,6 +90,10 @@ pub enum Action {
     None,
     Quit,
     Send(EngineCmd),
+    /// Get the recordings of this session ready to play. Answered by `App::on_loaded`.
+    Load(Box<SessionRecord>),
+    CloseSound,
+    Player(PlayerCmd),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -98,6 +118,7 @@ pub struct App {
     pub session: Option<SessionRecord>,
     /// Position of the chosen mic in the order on screen.
     pub compare_cursor: usize,
+    pub listen: ListenState,
     /// Shown above the footer until the next key.
     pub message: Option<String>,
     /// `Stop` and `CancelTest` commands not yet answered. While there are any, what else arrives
@@ -124,6 +145,7 @@ impl App {
             preset: Preset::default(),
             session: None,
             compare_cursor: 0,
+            listen: ListenState::default(),
             message: None,
             pending_stops: 0,
         }
@@ -163,6 +185,7 @@ impl App {
                     Screen::Devices => self.on_devices_key(code),
                     Screen::Test => self.on_test_key(code),
                     Screen::Compare => self.on_compare_key(code),
+                    Screen::Listen => self.on_listen_key(code),
                     _ => vec![],
                 };
             }
@@ -231,6 +254,76 @@ impl App {
         vec![]
     }
 
+    fn on_listen_key(&mut self, code: KeyCode) -> Vec<Action> {
+        let listen = &mut self.listen;
+        if listen.status != ListenStatus::Ready {
+            return vec![];
+        }
+        let before = listen.selected();
+        match code {
+            KeyCode::Up => listen.move_cursor(false),
+            KeyCode::Down => listen.move_cursor(true),
+            KeyCode::Char('o') => listen.wants_optimised = !listen.wants_optimised,
+            KeyCode::Char('b') => listen.toggle_blind(random()),
+            KeyCode::Char(' ') => {
+                listen.is_playing = !listen.is_playing;
+                return vec![Action::Player(PlayerCmd::Play(listen.is_playing))];
+            }
+            KeyCode::Left => return vec![Action::Player(PlayerCmd::Skip(-SKIP_SECS))],
+            KeyCode::Right => return vec![Action::Player(PlayerCmd::Skip(SKIP_SECS))],
+            _ => {}
+        }
+        match listen.selected() {
+            Some((track, version)) if listen.selected() != before => {
+                vec![Action::Player(PlayerCmd::Select(track, version))]
+            }
+            _ => vec![],
+        }
+    }
+
+    /// Starts loading once all mics are closed.
+    fn load_if_possible(&mut self) -> Vec<Action> {
+        match &self.session {
+            Some(session)
+                if self.pending_stops == 0
+                    && self.listen.status == ListenStatus::WaitingForMics =>
+            {
+                self.listen.status = ListenStatus::Loading;
+                vec![Action::Load(Box::new(session.clone()))]
+            }
+            _ => vec![],
+        }
+    }
+
+    /// The player is ready, and paused, or there is a reason why it is not.
+    pub fn on_loaded(&mut self, result: Result<Playable, String>) -> Vec<Action> {
+        let Some(session) = &self.session else {
+            return vec![];
+        };
+        let playable = match result {
+            Ok(playable) => playable,
+            Err(message) => {
+                self.listen.status = ListenStatus::Failed(message);
+                return vec![];
+            }
+        };
+        let ranked = ranked_positions(session);
+        let chosen = ranked.get(self.compare_cursor);
+        let track_of = |mic: &usize| playable.tracks.iter().position(|(m, _)| m == mic);
+        let order: Vec<usize> = ranked.iter().filter_map(track_of).collect();
+        let chosen = chosen.and_then(track_of);
+        self.listen = ListenState {
+            status: ListenStatus::Ready,
+            cursor: order.iter().position(|t| Some(*t) == chosen).unwrap_or(0),
+            order,
+            playable,
+            ..ListenState::default()
+        };
+        let selected = self.listen.selected();
+        let select = |(track, version)| Action::Player(PlayerCmd::Select(track, version));
+        selected.map(select).into_iter().collect()
+    }
+
     fn start_test(&mut self, mics: Vec<MicInfo>) -> Vec<Action> {
         if mics.is_empty() {
             self.message = Some("There is no mic to test".into());
@@ -255,17 +348,36 @@ impl App {
                 self.message = Some("There is no mic to listen to".into());
                 return vec![];
             }
+            // Before the mics are opened, or they would hear it.
+            let mut actions = self.leave();
             self.screen = screen;
             self.quiet.clear();
-            return vec![Action::Send(EngineCmd::Monitor(mics))];
+            actions.push(Action::Send(EngineCmd::Monitor(mics)));
+            return actions;
         }
-        let left = std::mem::replace(&mut self.screen, screen);
-        if left == Screen::Live {
-            self.live.clear();
-            self.pending_stops += 1;
-            return vec![Action::Send(EngineCmd::Stop)];
+        let mut actions = self.leave();
+        self.screen = screen;
+        if screen == Screen::Listen && self.session.is_some() {
+            self.listen.status = ListenStatus::WaitingForMics;
+            actions.extend(self.load_if_possible());
         }
-        vec![]
+        actions
+    }
+
+    /// Ends what only the current screen needs.
+    fn leave(&mut self) -> Vec<Action> {
+        match self.screen {
+            Screen::Live => {
+                self.live.clear();
+                self.pending_stops += 1;
+                vec![Action::Send(EngineCmd::Stop)]
+            }
+            Screen::Listen => {
+                self.listen = ListenState::default();
+                vec![Action::CloseSound]
+            }
+            _ => vec![],
+        }
     }
 
     /// Whether an open mic has been very quiet for a while.
@@ -305,12 +417,16 @@ impl App {
             }
             // No screen starts takes yet.
             EngineEvent::TakeStarted | EngineEvent::TakeFinished(_) => {}
-            EngineEvent::Stopped if self.pending_stops > 0 => self.pending_stops -= 1,
-            EngineEvent::Stopped => {
+            EngineEvent::Stopped if self.pending_stops > 0 => {
+                self.pending_stops -= 1;
+                return self.load_if_possible();
+            }
+            EngineEvent::Stopped if self.screen == Screen::Live => {
                 // Not asked for, so no mic could be opened.
                 self.live.clear();
                 self.screen = Screen::Devices;
             }
+            EngineEvent::Stopped => {}
         }
         vec![]
     }
@@ -330,8 +446,10 @@ pub(crate) mod tests {
     use super::*;
     use crate::devices::tests::mic;
     use crate::guided::TestStep;
+    use crate::playback::Version;
     use crate::tui::screens::compare::tests::{comparing, result, session};
     use crate::tui::screens::devices::tests::desk;
+    use crate::tui::screens::listen::tests::listening;
     use crate::types::Transport;
 
     pub(crate) fn key(code: KeyCode) -> KeyEvent {
@@ -366,6 +484,10 @@ pub(crate) mod tests {
                     check_compare_key(label);
                     continue;
                 }
+                Some(Screen::Listen) => {
+                    check_listen_key(label);
+                    continue;
+                }
                 _ => {}
             }
             match *label {
@@ -391,13 +513,12 @@ pub(crate) mod tests {
                     assert_eq!(app.screen, Screen::Test);
                     press(&mut app, '4');
                     assert_eq!(app.screen, Screen::Compare);
+                    press(&mut app, '5');
+                    assert_eq!(app.screen, Screen::Listen);
                     press(&mut app, '1');
-                    for c in '5'..='6' {
-                        app.message = None;
-                        assert_eq!(press(&mut app, c), []);
-                        assert_eq!(app.screen, Screen::Devices);
-                        assert_eq!(app.message.as_deref(), Some("Not available yet"));
-                    }
+                    assert_eq!(press(&mut app, '6'), []);
+                    assert_eq!(app.screen, Screen::Devices);
+                    assert_eq!(app.message.as_deref(), Some("Not available yet"));
                 }
                 "Esc" => {
                     press(&mut app, '2');
@@ -500,8 +621,17 @@ pub(crate) mod tests {
                 }
             }
             "Enter" => {
-                app.on_key(key(KeyCode::Enter));
-                assert_eq!(app.message.as_deref(), Some("Not available yet"));
+                let session = app.session.clone().unwrap();
+                app.compare_cursor = 1;
+                let load = Action::Load(Box::new(session));
+                assert_eq!(app.on_key(key(KeyCode::Enter)), [load]);
+                assert_eq!(app.screen, Screen::Listen);
+                app.on_loaded(Ok(Playable {
+                    tracks: vec![(0, true), (1, true), (2, true)],
+                    duration: 9.0,
+                }));
+                let chosen = ranked_positions(app.session.as_ref().unwrap())[1];
+                assert_eq!(app.listen.selected(), Some((chosen, Version::Original)));
             }
             "t" => {
                 // With the test's own preset, and the mics that are still there.
@@ -517,6 +647,75 @@ pub(crate) mod tests {
             }
             other => panic!("no test for {other}"),
         }
+    }
+
+    fn check_listen_key(label: &str) {
+        let mut app = listening(&["Good", "Fair", "Poor"]);
+        let player = |cmd| vec![Action::Player(cmd)];
+        let select = |track, version| player(PlayerCmd::Select(track, version));
+        match label {
+            "↑↓" => {
+                let mut on = |code| app.on_key(key(code));
+                assert_eq!(on(KeyCode::Up), []);
+                assert_eq!(on(KeyCode::Down), select(1, Version::Original));
+                assert_eq!(on(KeyCode::Down), select(2, Version::Original));
+                assert_eq!(on(KeyCode::Down), []);
+                assert_eq!(on(KeyCode::Up), select(1, Version::Original));
+            }
+            "o" => {
+                assert_eq!(press(&mut app, 'o'), select(0, Version::Optimised));
+                app.on_key(key(KeyCode::Down));
+                // The last one has none, and the wish is kept for the others.
+                assert_eq!(app.on_key(key(KeyCode::Down)), select(2, Version::Original));
+                assert_eq!(app.on_key(key(KeyCode::Up)), select(1, Version::Optimised));
+                assert_eq!(press(&mut app, 'o'), select(1, Version::Original));
+            }
+            "Space" => {
+                assert_eq!(press(&mut app, ' '), player(PlayerCmd::Play(true)));
+                assert_eq!(press(&mut app, ' '), player(PlayerCmd::Play(false)));
+            }
+            "← →" => {
+                let skip = |secs| player(PlayerCmd::Skip(secs));
+                assert_eq!(app.on_key(key(KeyCode::Left)), skip(-2.0));
+                assert_eq!(app.on_key(key(KeyCode::Right)), skip(2.0));
+            }
+            "b" => {
+                press(&mut app, 'b');
+                assert!(app.listen.is_blind);
+                assert_eq!(press(&mut app, 'b'), []);
+                assert!(!app.listen.is_blind);
+            }
+            other => panic!("no test for {other}"),
+        }
+    }
+
+    #[test]
+    fn playback_never_overlaps_with_open_mics() {
+        let mut app = ready();
+        app.session = Some(session(vec![result("mac", -25.0, -60.0, false)]));
+        let load = Action::Load(Box::new(app.session.clone().unwrap()));
+        press(&mut app, '2');
+        assert_eq!(press(&mut app, '5'), stop());
+        assert_eq!(app.listen.status, ListenStatus::WaitingForMics);
+        assert_eq!(press(&mut app, ' '), []);
+        assert_eq!(app.on_event(EngineEvent::Stopped), [load]);
+        assert_eq!(app.on_event(EngineEvent::Stopped), [], "only once");
+        assert_eq!(app.screen, Screen::Listen);
+        // The other way round: first silence, then the mics.
+        let actions = press(&mut app, '2');
+        assert!(
+            matches!(
+                actions[..],
+                [Action::CloseSound, Action::Send(EngineCmd::Monitor(_))]
+            ),
+            "{actions:?}"
+        );
+        assert_eq!(app.listen.status, ListenStatus::Closed);
+
+        // Left before the mics were closed: nothing is loaded.
+        press(&mut app, '5');
+        assert_eq!(press(&mut app, '4'), [Action::CloseSound]);
+        assert_eq!(app.on_event(EngineEvent::Stopped), []);
     }
 
     #[test]

@@ -81,12 +81,12 @@ Files: `src/tui/screens/compare.rs`, `src/tui/app.rs`
 **Lining mics up** (`align.rs`)
 ```rust
 pub struct Aligned { pub tracks: Vec<Vec<f32>>, pub offsets_ms: Vec<f32> }   // 48 kHz, equal length
-pub fn align(recs: &[Recording], speech: &[Range<usize>]) -> Result<Aligned>;   // speech cut per mic
+pub fn align(recs: &[&Recording], speech: &[Range<usize>]) -> Result<Aligned>;   // speech cut per mic
 ```
 1. `fit_clock` each mic, giving its true rate and start time.
 2. Resample each to 48 kHz with ratio `48000 / rate_hz`, which removes both rate difference and drift: `Async::<f32>::new_sinc(ratio, 1.1, &SincInterpolationParameters::new(128, WindowFunction::BlackmanHarris2), 1024, 1, FixedAsync::Input)`, then `process_all`.
 3. Trim every track to the latest start and the earliest end.
-4. Fine offset against the first track: cross-correlate the 300 Hz to 3 kHz band by FFT within ± 100 ms over the speech part. Apply it only if the normalised peak is above 0.3; otherwise keep the host-time alignment.
+4. Fine offset against the first track: cross-correlate the 300 Hz to 3 kHz band by FFT within ± 100 ms over the speech part. Apply it only if the normalised peak is above 0.3; otherwise keep the host-time alignment. The first track is the first one that is not silent, and the peak may be negative, so a mic with reversed polarity lines up too. `process_all` trims its delay to whole samples, which can place a track one sample (0.02 ms) early.
 
 This issue changes `build_session`: it still saves and measures the raw originals, but now also calls `align` and writes `aligned/<original_file>` (48 kHz) for listening. It runs `optimise` on the **aligned** track, so every version of every mic lines up. The aligned path is derived from `MicResult::original_file`, so no new field is needed; if that file is missing, Listen uses the raw original. Lost mics join only if they cover at least 3 s of speech.
 
@@ -96,16 +96,17 @@ pub enum Version { Original, Optimised }
 pub struct PlayTrack { pub original: Arc<[f32]>, pub optimised: Option<Arc<[f32]>>,
     pub gain_original: f32, pub gain_optimised: f32 }
 pub fn match_gains(tracks: &mut [PlayTrack], rate: u32);
-pub struct PlayerCore;        // new(tracks, Arc<PlayerShared>); fill(&mut self, out: &mut [f32], channels: usize)
-pub struct Player;            // open(tracks), select(usize, Version), toggle(), seek(secs), position() -> f64
+pub struct PlayerCore;        // new(tracks, rate, Arc<PlayerShared>); fill(&mut self, out: &mut [f32], channels: usize)
+pub struct Player;            // open(tracks, rate), select(usize, Version), set_playing(bool), skip(secs), position() -> f64
+pub fn load(dir: &Path, session: &SessionRecord, rate: u32) -> Result<Loaded>;   // slow, so on a thread of its own
 ```
 - **Matched loudness:** measure `integrated_lufs` of every version, aim for -20 LUFS, then lower all gains by one shared amount if any peak would pass -1 dBFS. All stay matched. Without this, the louder mic always seems better.
 - **Real time:** `PlayerShared` is atomics only (track, version, playing, position, seek target). `fill` does not allocate, lock or block. Switching crossfades over 10 ms at the same position; pause and seek fade too. The stream owns its `Arc`s, and the UI keeps clones so memory is never freed in the callback.
 - **Output:** cpal's default output device with `default_output_config()`; tracks are resampled to its rate before opening. The same sample goes to every channel. Remember `play()`: streams start paused. Input streams are stopped first, so there is no feedback.
 
-Keys: `↑` `↓` switch mic, `o` original/optimised, `Space` play or pause, `←` `→` skip 2 s, `b` hides mic names and shuffles them for a blind test until pressed again. Loop at the end.
+Keys: `↑` `↓` switch mic, `o` original/optimised, `Space` play or pause, `←` `→` skip 2 s, `b` hides mic names and shuffles them for a blind test until pressed again. Loop at the end. After the blind test the mics keep their mixed order, now with names, so it can be seen which was which. The app loads the files only after the engine has answered `Stopped`, and closes the player before it opens a mic. `src/tui/sound.rs` holds the player, so `App` stays pure.
 
-Files: `src/align.rs`, `src/playback.rs`, `src/guided.rs`, `src/tui/screens/listen.rs`
+Files: `src/align.rs`, `src/playback.rs`, `src/guided.rs`, `src/tui/screens/listen.rs`, `src/tui/sound.rs`
 
 - [ ] Two copies of one signal, 37 ms apart with +80 ppm drift and different noise, align within 0.5 ms at both start and end
 - [ ] Unrelated signals keep the host-time alignment

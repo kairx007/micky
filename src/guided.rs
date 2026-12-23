@@ -3,6 +3,7 @@
 use std::ops::Range;
 use std::path::Path;
 
+use crate::align::align;
 use crate::analysis::analyse_mic;
 use crate::analysis::score::{score, suggest};
 use crate::capture::multi::MultiRecorder;
@@ -24,6 +25,16 @@ pub const READING_TEXT: &str = "The quick brown fox jumps over the lazy dog, whi
     thieves thought they thrilled the throne.";
 
 pub const SCHEMA: u32 = 1;
+
+/// A mic that was lost is lined up with the others only if it recorded this much speech. The
+/// others are cut to its length.
+const MIN_LOST_SECS: usize = 3;
+const ALIGNED_DIR: &str = "aligned";
+
+/// Where a session keeps the version of an original that is in step with the other mics.
+pub fn aligned_file(original_file: &str) -> String {
+    format!("{ALIGNED_DIR}/{original_file}")
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TestStep {
@@ -227,6 +238,8 @@ pub fn build_session(
     }
 
     let suggestion = suggest(&comparable(&recs, &metrics));
+    let aligned = align_all(&recs, cuts)?;
+    std::fs::create_dir(dir.join(ALIGNED_DIR))?;
     let names = slugs(recs.iter().map(|r| r.mic.name.as_str()));
     let mics = std::thread::scope(|scope| {
         let workers: Vec<_> = recs
@@ -234,8 +247,9 @@ pub fn build_session(
             .zip(metrics)
             .zip(causes)
             .zip(names)
-            .map(|(((rec, metrics), cause), name)| {
-                scope.spawn(move || save_mic(rec, metrics, cause, &name, preset, dir))
+            .zip(aligned)
+            .map(|((((rec, metrics), cause), name), aligned)| {
+                scope.spawn(move || save_mic(rec, aligned, metrics, cause, &name, preset, dir))
             })
             .collect();
         workers.into_iter().map(join).collect::<Result<Vec<_>>>()
@@ -267,6 +281,29 @@ fn measure(rec: &Recording, cuts: &TestCuts) -> MicMetrics {
     analyse_mic(silence, speech, rec.sample_rate(), rec.dropped_frames)
 }
 
+/// The recordings at 48 kHz and in step with each other, for listening. `None` for a mic that has
+/// too little to join.
+fn align_all(recs: &[Recording], cuts: &[TestCuts]) -> Result<Vec<Option<Vec<f32>>>> {
+    let joins = |rec: &Recording, cuts: &TestCuts| {
+        let speech = rec.samples.len().saturating_sub(cuts.speech.start);
+        let is_long = speech >= MIN_LOST_SECS * rec.sample_rate() as usize;
+        !rec.samples.is_empty() && (rec.state == StreamState::Running || is_long)
+    };
+    let joined: Vec<bool> = recs.iter().zip(cuts).map(|(r, c)| joins(r, c)).collect();
+    let chosen = recs
+        .iter()
+        .zip(cuts)
+        .zip(&joined)
+        .filter(|(_, joins)| **joins);
+    let (chosen, speech): (Vec<_>, Vec<_>) = chosen
+        .map(|((rec, cuts), _)| (rec, cuts.speech.clone()))
+        .unzip();
+    let mut tracks = align(&chosen, &speech)?.tracks.into_iter();
+    let track = |joins: bool| if joins { tracks.next() } else { None };
+    let tracks = joined.into_iter().map(track);
+    Ok(tracks.map(|t| t.filter(|t| !t.is_empty())).collect())
+}
+
 /// The mics as `suggest` should see them. One that was lost is not to be recommended, however good
 /// its beginning was.
 fn comparable(recs: &[Recording], metrics: &[MicMetrics]) -> Vec<(MicInfo, MicMetrics)> {
@@ -282,6 +319,7 @@ fn comparable(recs: &[Recording], metrics: &[MicMetrics]) -> Vec<(MicInfo, MicMe
 
 fn save_mic(
     rec: Recording,
+    aligned: Option<Vec<f32>>,
     metrics: MicMetrics,
     zero_cause: Option<ZeroCause>,
     name: &str,
@@ -293,7 +331,14 @@ fn save_mic(
     write_wav(&dir.join(&original_file), &rec.samples, rate)?;
     let tuning = tune(&metrics);
     let optimised_file = format!("{name}.optimised.wav");
-    let optimised = optimise(&rec.samples, rate, preset, &tuning)?;
+    // From the aligned version if there is one, so that both switch without a jump in time.
+    let optimised = match &aligned {
+        Some(aligned) => {
+            write_wav(&dir.join(aligned_file(&original_file)), aligned, CHAIN_RATE)?;
+            optimise(aligned, CHAIN_RATE, preset, &tuning)?
+        }
+        None => optimise(&rec.samples, rate, preset, &tuning)?,
+    };
     write_wav(&dir.join(&optimised_file), &optimised, CHAIN_RATE)?;
     Ok(MicResult {
         score: match rec.state {
@@ -465,6 +510,33 @@ pub(crate) mod tests {
             assert!(original == audio);
             let optimised = dir.path().join(mic.optimised_file.as_ref().unwrap());
             assert_eq!(read_wav(&optimised).unwrap().0.len(), audio.len());
+            let aligned = dir.path().join(aligned_file(&mic.original_file));
+            assert!(read_wav(&aligned).unwrap() == (audio.clone(), 48_000));
+        }
+    }
+
+    #[test]
+    fn a_lost_mic_is_lined_up_only_with_enough_speech() {
+        // The speech begins at 3.5 s.
+        for (secs, joins) in [(6.6, true), (6.4, false), (2.0, false)] {
+            let audio = heard(-25.0, -60.0, 48_000, 1);
+            let mut lost = recording("Lost", audio[..(secs * 48_000.0) as usize].to_vec());
+            lost.state = StreamState::Lost;
+            let dir = TempDir::new();
+            let recs = vec![lost, recording("Kept", audio.clone())];
+            let allowed = PermissionStatus::Authorized;
+            let cuts = [cuts(), cuts()];
+            let session = build_session(recs, &cuts, Preset::Natural, allowed, dir.path()).unwrap();
+            let len = |file: &str| read_wav(&dir.path().join(file)).map(|(x, _)| x.len()).ok();
+            let common = if joins {
+                (secs * 48_000.0) as usize
+            } else {
+                audio.len()
+            };
+            assert_eq!(len("aligned/lost.wav"), joins.then_some(common));
+            assert_eq!(len("aligned/kept.wav"), Some(common));
+            assert_eq!(len("lost.optimised.wav"), len("lost.wav"));
+            assert!(session.mics[0].score.is_none());
         }
     }
 

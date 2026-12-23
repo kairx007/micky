@@ -14,6 +14,11 @@ fn sessions(root: &Path) -> PathBuf {
     root.join("sessions")
 }
 
+/// Where the files of a session are.
+pub fn session_dir(root: &Path, id: &str) -> PathBuf {
+    sessions(root).join(id)
+}
+
 /// Makes a directory for a new session and names it after the local time. Its name is the id.
 /// Only the user can look inside, because it will hold recordings of a voice.
 pub fn new_session(root: &Path) -> Result<PathBuf> {
@@ -46,7 +51,7 @@ fn create_unused(sessions: &Path, id: &str) -> Result<PathBuf> {
 /// Writes `session.json` into the session's directory, which must exist. A crash halfway leaves
 /// the earlier file or none, never a broken one.
 pub fn save(root: &Path, session: &SessionRecord) -> Result<()> {
-    let dir = sessions(root).join(&session.id);
+    let dir = session_dir(root, &session.id);
     let draft = dir.join("session.json.tmp");
     fs::write(&draft, serde_json::to_string_pretty(session)?)?;
     fs::rename(draft, dir.join(SESSION_FILE))?;

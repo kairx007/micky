@@ -1,5 +1,6 @@
 //! micky: test, compare and optimise mics in the terminal.
 
+pub mod align;
 pub mod analysis;
 pub mod capture;
 pub mod cli;
@@ -12,6 +13,7 @@ pub mod history;
 pub mod optimiser;
 pub mod paths;
 pub mod permission;
+pub mod playback;
 pub mod synth;
 pub mod take;
 #[cfg(test)]
