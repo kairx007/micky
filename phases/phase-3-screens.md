@@ -24,7 +24,7 @@ Add `ratatui = "0.30"`. Use its re-export `ratatui::crossterm`; do not add cross
 Audio runs on a worker thread, so a slow terminal cannot cause lost audio. The capture ring holds 2 s and the worker polls every 20 ms.
 ```rust
 pub enum EngineCmd { Refresh, Monitor(Vec<MicInfo>), Stop, Quit }          // Phases 4 and 5 add variants
-pub enum EngineEvent { Devices(Vec<MicInfo>), Live(Vec<LiveReading>),
+pub enum EngineEvent { Permission(PermissionStatus), Devices(Vec<MicInfo>), Live(Vec<LiveReading>),
     MicFailed { mic: MicInfo, message: String }, Error(String), Stopped }
 #[derive(Clone, Debug)]
 pub struct LiveReading { pub mic: MicInfo, pub level: LevelReading, pub spectrum: Spectrum,
@@ -41,9 +41,10 @@ impl Engine {
     pub fn spawn(backend: Box<dyn AudioBackend>) -> Self;
     pub fn send(&self, cmd: EngineCmd);
     pub fn try_events(&self) -> Vec<EngineEvent>;
+    pub fn failure(&mut self) -> Option<String>;     // why the thread ended, if it panicked
 }                                                    // Drop sends Quit and joins
 ```
-The thread waits on `recv_timeout(20 ms)`, handles any command, then calls `step`. `Live` goes out on every second step (25 per second). Monitoring uses `MultiRecorder::keep_audio(false)` so memory does not grow. `Refresh` never interrupts monitoring. `AudioBackend::list()` returns its skipped-device warnings in `DeviceList::skipped` instead of printing them, because stderr would write over the full-screen app; show them as `App::message`, never on stderr. `zero_cause` is filled after 1 s of nothing but exact zeros and clears on the first non-zero sample.
+The thread waits on `recv_timeout(20 ms)`, handles any command, then calls `step`. `Live` goes out on every second step (25 per second). Monitoring uses `MultiRecorder::keep_audio(false)` so memory does not grow. `Refresh` never interrupts monitoring. `AudioBackend::list()` returns its skipped-device warnings in `DeviceList::skipped` instead of printing them, because stderr would write over the full-screen app; they arrive as `Error` events and show as `App::message`, never on stderr. `Refresh` also sends `Permission`, for the banner. `Stopped` answers `Stop`, and also comes unasked when no mic could be opened; `App` counts its unanswered stops to tell the two apart, or leaving Live and returning quickly would end the second visit. `zero_cause` is filled after 1 s of nothing but exact zeros and clears on the first non-zero sample.
 
 ### App
 ```rust
@@ -59,7 +60,7 @@ impl App {
 pub fn draw(app: &App, frame: &mut ratatui::Frame);  // pure: state in, cells out
 pub fn run(backend: Box<dyn AudioBackend>) -> Result<()>;
 ```
-`run`: `ratatui::try_init()` (it installs a panic hook that restores the terminal), then loop: take engine events, draw, `event::poll(33 ms)`, handle keys where `is_key_press()`. Call `ratatui::restore()` on every way out, including errors.
+`run`: `ratatui::try_init()` (it installs a panic hook that restores the terminal), then loop: take engine events, draw, `event::poll(33 ms)`, handle keys where `is_key_press()`. Call `ratatui::restore()` on every way out, including errors. That hook must not act on a panic of the engine thread, because the app is still drawing then: `run` sees `Engine::failure()`, restores the terminal and returns the error.
 
 ### Keys
 
@@ -113,7 +114,7 @@ One panel per mic, stacked, sharing the height equally:
 - **Meter:** -60 to 0 dBFS using eighth blocks (`▏` to `█`), green below -18, yellow to -6, red above, with a `│` at the peak hold, then the RMS and peak numbers. `CLIP` shows while `level.clipping` is true.
 - **Spectrum:** one column group per third-octave band, -90 to -20 dBFS, using `▁` to `█`. All mics use the same frequency axis, so a 16 kHz mic visibly stops early. Labels at 100, 1k and 10k. If a panel has under 5 rows, hide the spectrum and keep the meter.
 
-Trouble shows in the panel in place of the spectrum: `UNPLUGGED`, the message for the mic's `ZeroCause`, or a dropped-audio count. A gentle hint appears when RMS stays under -50 for 5 s ("very quiet: move closer or raise the input level"). Leaving Live sends `Stop`, which also turns off the macOS mic indicator.
+Trouble shows in the panel in place of the spectrum: `UNPLUGGED`, or the message for the mic's `ZeroCause`. Dropped audio is counted in the panel's title instead (`DROPPED 480 frames`), so one drop does not hide the spectrum for the rest of the visit. Panels too low for a spectrum show the trouble in place of the meter. A gentle hint appears when RMS stays under -50 for 5 s ("very quiet: move closer or raise the input level"). Leaving Live sends `Stop`, which also turns off the macOS mic indicator.
 
 Files: `src/tui/widgets.rs`, `src/tui/screens/live.rs`, `src/engine.rs`
 

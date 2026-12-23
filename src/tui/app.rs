@@ -2,9 +2,13 @@
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-use crate::engine::{EngineCmd, EngineEvent, LiveReading};
+use crate::engine::{EngineCmd, EngineEvent, LIVE_PER_SEC, LiveReading};
 use crate::tui::screens::devices::{DevicesState, MAX_SELECTED};
 use crate::types::PermissionStatus;
+
+/// A mic below this level for this many `Live` events, which is 5 s, gets a hint.
+const QUIET_DB: f32 = -50.0;
+const QUIET_EVENTS: u32 = 5 * LIVE_PER_SEC;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Screen {
@@ -71,6 +75,8 @@ pub struct App {
     pub permission: PermissionStatus,
     pub devices: DevicesState,
     pub live: Vec<LiveReading>,
+    /// For each open mic, how many `Live` events in a row it has been quiet.
+    quiet: Vec<u32>,
     /// Shown above the footer until the next key.
     pub message: Option<String>,
     /// `Stop` commands not yet answered. While there are any, `Live` events are leftovers.
@@ -91,6 +97,7 @@ impl App {
             permission: PermissionStatus::Unknown,
             devices: DevicesState::default(),
             live: Vec::new(),
+            quiet: Vec::new(),
             message: None,
             pending_stops: 0,
         }
@@ -155,6 +162,7 @@ impl App {
                 return vec![];
             }
             self.screen = screen;
+            self.quiet.clear();
             return vec![Action::Send(EngineCmd::Monitor(mics))];
         }
         let left = std::mem::replace(&mut self.screen, screen);
@@ -166,12 +174,22 @@ impl App {
         vec![]
     }
 
+    /// Whether an open mic has been very quiet for a while.
+    pub fn is_quiet(&self, mic: usize) -> bool {
+        self.quiet.get(mic).is_some_and(|n| *n >= QUIET_EVENTS)
+    }
+
     pub fn on_event(&mut self, event: EngineEvent) -> Vec<Action> {
         match event {
             EngineEvent::Permission(status) => self.permission = status,
             EngineEvent::Devices(mics) => self.devices.set_mics(mics),
             EngineEvent::Live(readings) => {
                 if self.screen == Screen::Live && self.pending_stops == 0 {
+                    self.quiet.resize(readings.len(), 0);
+                    for (count, reading) in self.quiet.iter_mut().zip(&readings) {
+                        let is_quiet = reading.level.rms_db < QUIET_DB;
+                        *count = if is_quiet { *count + 1 } else { 0 };
+                    }
                     self.live = readings;
                 }
             }

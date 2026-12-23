@@ -11,6 +11,13 @@ pub const KEY: Style = Style::new().fg(Color::Cyan);
 pub const TITLE: Style = Style::new().add_modifier(Modifier::BOLD);
 pub const CURSOR: Style = Style::new().add_modifier(Modifier::REVERSED);
 pub const PROBLEM: Style = Style::new().fg(Color::Red);
+pub const LEVEL_GOOD: Style = Style::new().fg(Color::Green);
+pub const LEVEL_HIGH: Style = Style::new().fg(Color::Yellow);
+pub const LEVEL_TOO_HIGH: Style = Style::new().fg(Color::Red);
+pub const CLIP: Style = Style::new()
+    .fg(Color::Red)
+    .add_modifier(Modifier::BOLD.union(Modifier::REVERSED));
+pub const SPECTRUM: Style = Style::new().fg(Color::Cyan);
 pub const MESSAGE: Style = Style::new().fg(Color::Yellow);
 
 pub const ELLIPSIS: char = '…';
