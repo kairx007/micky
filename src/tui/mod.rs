@@ -117,6 +117,7 @@ pub fn draw(app: &App, frame: &mut Frame) {
 fn draw_body(app: &App, frame: &mut Frame, area: Rect) {
     match app.screen {
         Screen::Live => screens::live::draw(app, frame, area),
+        Screen::Compare => screens::compare::draw(app, frame, area),
         Screen::Test => screens::test::draw(app, frame, area),
         _ => screens::devices::draw(app, frame, area),
     }

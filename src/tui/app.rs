@@ -5,7 +5,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use crate::engine::{EngineCmd, EngineEvent, LIVE_PER_SEC, LiveReading};
 use crate::guided::TestProgress;
 use crate::tui::screens::devices::{DevicesState, MAX_SELECTED};
-use crate::types::{PermissionStatus, Preset};
+use crate::types::{MicInfo, PermissionStatus, Preset, SessionRecord};
 
 /// A mic below this level for this many `Live` events, which is 5 s, gets a hint.
 const QUIET_DB: f32 = -50.0;
@@ -44,7 +44,7 @@ impl Screen {
     }
 
     pub fn is_available(self) -> bool {
-        matches!(self, Screen::Devices | Screen::Live | Screen::Test)
+        !matches!(self, Screen::Listen | Screen::History)
     }
 }
 
@@ -64,6 +64,9 @@ pub const KEYS: &[(Option<Screen>, &str, &str)] = &[
     (Some(Screen::Test), "Enter", "Start"),
     (Some(Screen::Test), "Esc", "Cancel"),
     (Some(Screen::Test), "p", "Preset"),
+    (Some(Screen::Compare), "← →", "Choose mic"),
+    (Some(Screen::Compare), "Enter", "Listen"),
+    (Some(Screen::Compare), "t", "Test again"),
 ];
 
 #[derive(Clone, Debug, PartialEq)]
@@ -91,6 +94,10 @@ pub struct App {
     quiet: Vec<u32>,
     pub test: TestState,
     pub preset: Preset,
+    /// The test shown on Compare: the last one, or one from History.
+    pub session: Option<SessionRecord>,
+    /// Position of the chosen mic in the order on screen.
+    pub compare_cursor: usize,
     /// Shown above the footer until the next key.
     pub message: Option<String>,
     /// `Stop` and `CancelTest` commands not yet answered. While there are any, what else arrives
@@ -115,6 +122,8 @@ impl App {
             quiet: Vec::new(),
             test: TestState::Ready,
             preset: Preset::default(),
+            session: None,
+            compare_cursor: 0,
             message: None,
             pending_stops: 0,
         }
@@ -153,6 +162,7 @@ impl App {
                 return match self.screen {
                     Screen::Devices => self.on_devices_key(code),
                     Screen::Test => self.on_test_key(code),
+                    Screen::Compare => self.on_compare_key(code),
                     _ => vec![],
                 };
             }
@@ -187,14 +197,41 @@ impl App {
         }
         match code {
             KeyCode::Char('p') => self.preset = self.preset.next(),
-            KeyCode::Enter => return self.start_test(),
+            KeyCode::Enter => return self.start_test(self.devices.chosen()),
             _ => {}
         }
         vec![]
     }
 
-    fn start_test(&mut self) -> Vec<Action> {
-        let mics = self.devices.chosen();
+    fn on_compare_key(&mut self, code: KeyCode) -> Vec<Action> {
+        let Some(session) = &self.session else {
+            return vec![];
+        };
+        match code {
+            KeyCode::Left => self.compare_cursor = self.compare_cursor.saturating_sub(1),
+            KeyCode::Right => {
+                let last = session.mics.len().saturating_sub(1);
+                self.compare_cursor = (self.compare_cursor + 1).min(last);
+            }
+            KeyCode::Enter => return self.go_to(Screen::Listen),
+            KeyCode::Char('t') => {
+                let mics = self
+                    .devices
+                    .connected(session.mics.iter().map(|m| &m.mic.id));
+                if mics.is_empty() {
+                    self.message = Some("None of these mics is connected now".into());
+                    return vec![];
+                }
+                self.preset = session.preset;
+                self.screen = Screen::Test;
+                return self.start_test(mics);
+            }
+            _ => {}
+        }
+        vec![]
+    }
+
+    fn start_test(&mut self, mics: Vec<MicInfo>) -> Vec<Action> {
         if mics.is_empty() {
             self.message = Some("There is no mic to test".into());
             return vec![];
@@ -258,7 +295,9 @@ impl App {
             EngineEvent::Test(progress) => self.test = TestState::Running(progress),
             EngineEvent::TestFinished(session) => {
                 self.test = TestState::Ready;
-                self.add_message(&session.suggestion.reason);
+                self.session = Some(*session);
+                self.compare_cursor = 0;
+                self.screen = Screen::Compare;
             }
             EngineEvent::TestFailed(message) => {
                 self.test = TestState::Ready;
@@ -291,6 +330,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::devices::tests::mic;
     use crate::guided::TestStep;
+    use crate::tui::screens::compare::tests::{comparing, result, session};
     use crate::tui::screens::devices::tests::desk;
     use crate::types::Transport;
 
@@ -317,9 +357,16 @@ pub(crate) mod tests {
     fn every_key_in_the_table_works() {
         for (screen, label, _) in KEYS {
             let mut app = ready();
-            if *screen == Some(Screen::Test) {
-                check_test_key(label);
-                continue;
+            match screen {
+                Some(Screen::Test) => {
+                    check_test_key(label);
+                    continue;
+                }
+                Some(Screen::Compare) => {
+                    check_compare_key(label);
+                    continue;
+                }
+                _ => {}
             }
             match *label {
                 "?" => {
@@ -342,8 +389,10 @@ pub(crate) mod tests {
                     assert_eq!(app.screen, Screen::Devices);
                     press(&mut app, '3');
                     assert_eq!(app.screen, Screen::Test);
+                    press(&mut app, '4');
+                    assert_eq!(app.screen, Screen::Compare);
                     press(&mut app, '1');
-                    for c in '4'..='6' {
+                    for c in '5'..='6' {
                         app.message = None;
                         assert_eq!(press(&mut app, c), []);
                         assert_eq!(app.screen, Screen::Devices);
@@ -431,6 +480,53 @@ pub(crate) mod tests {
             }
             other => panic!("no test for {other}"),
         }
+    }
+
+    fn check_compare_key(label: &str) {
+        let names = ["mac", "usb", "gone"];
+        let mics = names.map(|name| result(name, -25.0, -60.0, false));
+        let mut app = comparing(mics.to_vec());
+        match label {
+            "← →" => {
+                for (code, want) in [
+                    (KeyCode::Left, 0),
+                    (KeyCode::Right, 1),
+                    (KeyCode::Right, 2),
+                    (KeyCode::Right, 2),
+                    (KeyCode::Left, 1),
+                ] {
+                    app.on_key(key(code));
+                    assert_eq!(app.compare_cursor, want);
+                }
+            }
+            "Enter" => {
+                app.on_key(key(KeyCode::Enter));
+                assert_eq!(app.message.as_deref(), Some("Not available yet"));
+            }
+            "t" => {
+                // With the test's own preset, and the mics that are still there.
+                let mics = desk()[..2].to_vec();
+                let preset = Preset::Natural;
+                let start = Action::Send(EngineCmd::StartTest { mics, preset });
+                assert_eq!(press(&mut app, 't'), [start]);
+                assert_eq!((app.screen, app.test), (Screen::Test, TestState::Starting));
+
+                let mut app = comparing(vec![result("gone", -25.0, -60.0, false)]);
+                assert_eq!(press(&mut app, 't'), []);
+                assert!(app.message.is_some() && app.screen == Screen::Compare);
+            }
+            other => panic!("no test for {other}"),
+        }
+    }
+
+    #[test]
+    fn a_finished_test_opens_compare() {
+        let mut app = testing();
+        app.compare_cursor = 3;
+        let session = session(vec![result("mac", -25.0, -60.0, false)]);
+        app.on_event(EngineEvent::TestFinished(Box::new(session.clone())));
+        assert_eq!((app.screen, app.compare_cursor), (Screen::Compare, 0));
+        assert_eq!((app.session, app.test), (Some(session), TestState::Ready));
     }
 
     fn progress(step: TestStep) -> TestProgress {
