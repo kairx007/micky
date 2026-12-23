@@ -3,6 +3,7 @@
 pub mod app;
 pub mod screens;
 pub mod theme;
+pub mod widgets;
 
 use std::time::Duration;
 
@@ -115,10 +116,7 @@ pub fn draw(app: &App, frame: &mut Frame) {
 
 fn draw_body(app: &App, frame: &mut Frame, area: Rect) {
     match app.screen {
-        Screen::Live => {
-            let text = format!("{} inputs open", app.live.len());
-            frame.render_widget(Paragraph::new(text), area);
-        }
+        Screen::Live => screens::live::draw(app, frame, area),
         _ => screens::devices::draw(app, frame, area),
     }
 }

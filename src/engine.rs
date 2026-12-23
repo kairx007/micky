@@ -15,8 +15,9 @@ use crate::types::{LevelReading, MicInfo, PermissionStatus, Spectrum, StreamStat
 pub const THREAD: &str = "engine";
 
 const POLL: Duration = Duration::from_millis(20);
-/// Steps per `Live` event: 25 events a second.
+/// Steps per `Live` event.
 const LIVE_EVERY: u32 = 2;
+pub const LIVE_PER_SEC: u32 = 1000 / (POLL.as_millis() as u32 * LIVE_EVERY);
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum EngineCmd {
