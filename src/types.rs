@@ -53,6 +53,17 @@ pub struct MicInfo {
     pub is_default: bool,
 }
 
+impl MicInfo {
+    /// For people to read.
+    pub fn channels_label(&self) -> String {
+        match self.channels {
+            1 => "mono".into(),
+            2 => "stereo".into(),
+            n => n.to_string(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PermissionStatus {

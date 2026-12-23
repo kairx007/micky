@@ -129,16 +129,12 @@ fn write_table(mics: &[MicInfo], out: &mut dyn Write) -> std::io::Result<()> {
     for m in mics {
         let marker = if m.is_default { '*' } else { ' ' };
         let rate = format!("{} Hz", m.sample_rate);
-        let channels = match m.channels {
-            1 => "mono".into(),
-            2 => "stereo".into(),
-            n => n.to_string(),
-        };
         writeln!(
             out,
-            "{marker} {:name_width$}  {:10}  {rate:>8}  {channels}",
+            "{marker} {:name_width$}  {:10}  {rate:>8}  {}",
             m.name,
-            m.transport.label()
+            m.transport.label(),
+            m.channels_label()
         )?;
     }
     if mics.iter().any(|m| m.is_default) {
