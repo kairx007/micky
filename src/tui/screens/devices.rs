@@ -99,6 +99,13 @@ impl DevicesState {
         true
     }
 
+    /// The mics of an earlier test that are connected now, with their present rates.
+    pub fn connected<'a>(&self, wanted: impl Iterator<Item = &'a MicId>) -> Vec<MicInfo> {
+        let mics = self.mics.as_deref().unwrap_or_default();
+        let find = |id: &MicId| mics.iter().find(|m| m.id == *id).cloned();
+        wanted.filter_map(find).collect()
+    }
+
     /// The selected mics from top to bottom, or the one under the cursor if none is selected.
     pub fn chosen(&self) -> Vec<MicInfo> {
         let is_chosen = |m: &MicInfo| match self.selected.is_empty() {

@@ -18,6 +18,15 @@ pub const CLIP: Style = Style::new()
     .fg(Color::Red)
     .add_modifier(Modifier::BOLD.union(Modifier::REVERSED));
 pub const SPECTRUM: Style = Style::new().fg(Color::Cyan);
+pub const BEST: Style = Style::new().add_modifier(Modifier::BOLD);
+/// One per mic on the Compare screen, with a symbol that says the same.
+pub const MICS: [Style; 4] = [
+    Style::new().fg(Color::Green),
+    Style::new().fg(Color::Magenta),
+    Style::new().fg(Color::Yellow),
+    Style::new().fg(Color::Blue),
+];
+pub const MIC_SYMBOLS: [char; 4] = ['●', '▲', '■', '◆'];
 pub const PROGRESS: Style = Style::new().fg(Color::Cyan);
 pub const MESSAGE: Style = Style::new().fg(Color::Yellow);
 
