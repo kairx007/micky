@@ -262,6 +262,7 @@ mod tests {
             noise_spectrum: empty,
             all_zero: false,
             dropped_frames: 0,
+            zero_pct: 0.0,
         }
     }
 

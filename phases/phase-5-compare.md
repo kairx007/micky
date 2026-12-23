@@ -21,7 +21,7 @@ src/tui/screens/{test,compare,listen,history}.rs
 ```
 
 ### Session on disk
-`<data_dir>/sessions/<id>/`, with `id` from `jiff::Zoned::now().strftime("%Y%m%d-%H%M%S")` and `-2` added if it exists. It holds `session.json` (a `SessionRecord`, `schema: 1`), `<slug>.wav` originals, `<slug>.optimised.wav`, and `aligned/` for playback. Create session directories with mode 0700: these are voice recordings.
+`<data_dir>/sessions/<id>/`, with `id` from `jiff::ZonedDateTime::now().strftime("%Y%m%d-%H%M%S")` and `-2` added if it exists. It holds `session.json` (a `SessionRecord`, `schema: 1`), `<slug>.wav` originals, `<slug>.optimised.wav`, and `aligned/` for playback. Create session directories with mode 0700: these are voice recordings.
 
 ### Engine additions
 ```rust

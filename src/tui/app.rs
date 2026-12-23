@@ -3,8 +3,9 @@
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::engine::{EngineCmd, EngineEvent, LIVE_PER_SEC, LiveReading};
+use crate::guided::TestProgress;
 use crate::tui::screens::devices::{DevicesState, MAX_SELECTED};
-use crate::types::PermissionStatus;
+use crate::types::{PermissionStatus, Preset};
 
 /// A mic below this level for this many `Live` events, which is 5 s, gets a hint.
 const QUIET_DB: f32 = -50.0;
@@ -43,7 +44,7 @@ impl Screen {
     }
 
     pub fn is_available(self) -> bool {
-        matches!(self, Screen::Devices | Screen::Live)
+        matches!(self, Screen::Devices | Screen::Live | Screen::Test)
     }
 }
 
@@ -60,6 +61,9 @@ pub const KEYS: &[(Option<Screen>, &str, &str)] = &[
     (Some(Screen::Devices), "Enter", "Live"),
     (Some(Screen::Devices), "v", "Virtual mics"),
     (Some(Screen::Devices), "r", "Refresh"),
+    (Some(Screen::Test), "Enter", "Start"),
+    (Some(Screen::Test), "Esc", "Cancel"),
+    (Some(Screen::Test), "p", "Preset"),
 ];
 
 #[derive(Clone, Debug, PartialEq)]
@@ -67,6 +71,14 @@ pub enum Action {
     None,
     Quit,
     Send(EngineCmd),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum TestState {
+    Ready,
+    /// The mics are being opened.
+    Starting,
+    Running(TestProgress),
 }
 
 pub struct App {
@@ -77,9 +89,12 @@ pub struct App {
     pub live: Vec<LiveReading>,
     /// For each open mic, how many `Live` events in a row it has been quiet.
     quiet: Vec<u32>,
+    pub test: TestState,
+    pub preset: Preset,
     /// Shown above the footer until the next key.
     pub message: Option<String>,
-    /// `Stop` commands not yet answered. While there are any, `Live` events are leftovers.
+    /// `Stop` and `CancelTest` commands not yet answered. While there are any, what else arrives
+    /// from an open mic is left over from before.
     pending_stops: u32,
 }
 
@@ -98,6 +113,8 @@ impl App {
             devices: DevicesState::default(),
             live: Vec::new(),
             quiet: Vec::new(),
+            test: TestState::Ready,
+            preset: Preset::default(),
             message: None,
             pending_stops: 0,
         }
@@ -120,12 +137,25 @@ impl App {
             KeyCode::Esc if self.show_help => self.show_help = false,
             // Whatever the help covers must not change unseen.
             _ if self.show_help => {}
+            KeyCode::Esc if self.is_testing() => {
+                self.test = TestState::Ready;
+                self.pending_stops += 1;
+                return vec![Action::Send(EngineCmd::CancelTest)];
+            }
+            KeyCode::Char('1'..='6') if self.is_testing() => {
+                self.message = Some("Press Esc to cancel the test first".into());
+            }
             KeyCode::Esc => return self.go_to(Screen::Devices),
             KeyCode::Char(c @ '1'..='6') => {
                 return self.go_to(Screen::ALL[c as usize - '1' as usize]);
             }
-            _ if self.screen == Screen::Devices => return self.on_devices_key(key.code),
-            _ => {}
+            code => {
+                return match self.screen {
+                    Screen::Devices => self.on_devices_key(code),
+                    Screen::Test => self.on_test_key(code),
+                    _ => vec![],
+                };
+            }
         }
         vec![]
     }
@@ -145,6 +175,33 @@ impl App {
             _ => {}
         }
         vec![]
+    }
+
+    fn is_testing(&self) -> bool {
+        self.test != TestState::Ready
+    }
+
+    fn on_test_key(&mut self, code: KeyCode) -> Vec<Action> {
+        if self.is_testing() {
+            return vec![];
+        }
+        match code {
+            KeyCode::Char('p') => self.preset = self.preset.next(),
+            KeyCode::Enter => return self.start_test(),
+            _ => {}
+        }
+        vec![]
+    }
+
+    fn start_test(&mut self) -> Vec<Action> {
+        let mics = self.devices.chosen();
+        if mics.is_empty() {
+            self.message = Some("There is no mic to test".into());
+            return vec![];
+        }
+        self.test = TestState::Starting;
+        let preset = self.preset;
+        vec![Action::Send(EngineCmd::StartTest { mics, preset })]
     }
 
     fn go_to(&mut self, screen: Screen) -> Vec<Action> {
@@ -196,6 +253,17 @@ impl App {
             EngineEvent::MicFailed { message, .. } | EngineEvent::Error(message) => {
                 self.add_message(&message);
             }
+            EngineEvent::Test(_) | EngineEvent::TestFinished(_) | EngineEvent::TestFailed(_)
+                if !self.is_testing() || self.pending_stops > 0 => {}
+            EngineEvent::Test(progress) => self.test = TestState::Running(progress),
+            EngineEvent::TestFinished(session) => {
+                self.test = TestState::Ready;
+                self.add_message(&session.suggestion.reason);
+            }
+            EngineEvent::TestFailed(message) => {
+                self.test = TestState::Ready;
+                self.add_message(&message);
+            }
             // No screen starts takes yet.
             EngineEvent::TakeStarted | EngineEvent::TakeFinished(_) => {}
             EngineEvent::Stopped if self.pending_stops > 0 => self.pending_stops -= 1,
@@ -222,6 +290,7 @@ impl App {
 pub(crate) mod tests {
     use super::*;
     use crate::devices::tests::mic;
+    use crate::guided::TestStep;
     use crate::tui::screens::devices::tests::desk;
     use crate::types::Transport;
 
@@ -246,8 +315,12 @@ pub(crate) mod tests {
 
     #[test]
     fn every_key_in_the_table_works() {
-        for (_, label, _) in KEYS {
+        for (screen, label, _) in KEYS {
             let mut app = ready();
+            if *screen == Some(Screen::Test) {
+                check_test_key(label);
+                continue;
+            }
             match *label {
                 "?" => {
                     press(&mut app, '?');
@@ -267,7 +340,10 @@ pub(crate) mod tests {
                     assert_eq!(app.screen, Screen::Live);
                     assert_eq!(press(&mut app, '1'), stop());
                     assert_eq!(app.screen, Screen::Devices);
-                    for c in '3'..='6' {
+                    press(&mut app, '3');
+                    assert_eq!(app.screen, Screen::Test);
+                    press(&mut app, '1');
+                    for c in '4'..='6' {
                         app.message = None;
                         assert_eq!(press(&mut app, c), []);
                         assert_eq!(app.screen, Screen::Devices);
@@ -320,6 +396,93 @@ pub(crate) mod tests {
                 other => panic!("no test for {other}"),
             }
         }
+    }
+
+    /// An app in which a test was just started.
+    fn testing() -> App {
+        let mut app = ready();
+        press(&mut app, '3');
+        let mics = desk()[..1].to_vec();
+        let preset = Preset::ClearVoice;
+        let start = Action::Send(EngineCmd::StartTest { mics, preset });
+        assert_eq!(app.on_key(key(KeyCode::Enter)), [start]);
+        app
+    }
+
+    fn check_test_key(label: &str) {
+        let mut app = testing();
+        match label {
+            "Enter" => assert_eq!(app.on_key(key(KeyCode::Enter)), [], "only once"),
+            "Esc" => {
+                let cancel = Action::Send(EngineCmd::CancelTest);
+                assert_eq!(app.on_key(key(KeyCode::Esc)), [cancel]);
+                assert_eq!((&app.test, app.screen), (&TestState::Ready, Screen::Test));
+                assert_eq!(app.on_key(key(KeyCode::Esc)), []);
+                assert_eq!(app.screen, Screen::Devices);
+            }
+            "p" => {
+                press(&mut app, 'p');
+                assert_eq!(app.preset, Preset::ClearVoice, "not during a test");
+                app.on_event(EngineEvent::TestFailed("no".into()));
+                for next in [Preset::NoisyRoom, Preset::Natural, Preset::ClearVoice] {
+                    press(&mut app, 'p');
+                    assert_eq!(app.preset, next);
+                }
+            }
+            other => panic!("no test for {other}"),
+        }
+    }
+
+    fn progress(step: TestStep) -> TestProgress {
+        TestProgress {
+            step,
+            remaining_secs: 1.0,
+            step_secs: 3.0,
+            live: vec![],
+        }
+    }
+
+    #[test]
+    fn a_running_test_is_not_left_by_accident() {
+        let mut app = testing();
+        app.on_event(EngineEvent::Test(progress(TestStep::Silence)));
+        for c in '1'..='6' {
+            assert_eq!(press(&mut app, c), []);
+            assert_eq!(app.screen, Screen::Test);
+            assert!(app.message.as_ref().unwrap().contains("Esc"));
+        }
+        app.on_event(EngineEvent::TestFailed("no audio".into()));
+        assert_eq!(
+            (app.test, app.message.unwrap()),
+            (
+                TestState::Ready,
+                "Press Esc to cancel the test first | no audio".into()
+            )
+        );
+    }
+
+    #[test]
+    fn events_of_a_cancelled_test_are_ignored() {
+        let mut app = testing();
+        app.on_key(key(KeyCode::Esc));
+        app.on_event(EngineEvent::Test(progress(TestStep::Silence)));
+        assert_eq!(app.test, TestState::Ready);
+        // Started again before the first one's cancel was answered.
+        app.on_key(key(KeyCode::Enter));
+        app.on_event(EngineEvent::Test(progress(TestStep::Speech)));
+        assert_eq!(app.test, TestState::Starting);
+        app.on_event(EngineEvent::Stopped);
+        app.on_event(EngineEvent::Test(progress(TestStep::Countdown)));
+        assert_eq!(app.test, TestState::Running(progress(TestStep::Countdown)));
+        assert_eq!(app.screen, Screen::Test);
+    }
+
+    #[test]
+    fn a_test_needs_a_mic() {
+        let mut app = App::new();
+        press(&mut app, '3');
+        assert_eq!(app.on_key(key(KeyCode::Enter)), []);
+        assert!(app.message.is_some() && app.test == TestState::Ready);
     }
 
     #[test]

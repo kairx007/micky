@@ -18,6 +18,7 @@ pub const CLIP: Style = Style::new()
     .fg(Color::Red)
     .add_modifier(Modifier::BOLD.union(Modifier::REVERSED));
 pub const SPECTRUM: Style = Style::new().fg(Color::Cyan);
+pub const PROGRESS: Style = Style::new().fg(Color::Cyan);
 pub const MESSAGE: Style = Style::new().fg(Color::Yellow);
 
 pub const ELLIPSIS: char = '…';

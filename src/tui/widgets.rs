@@ -20,6 +20,36 @@ const ACROSS: [&str; 9] = [" ", "▏", "▎", "▍", "▌", "▋", "▊", "▉",
 /// Filled from the bottom, by eighths of a cell.
 const UP: [&str; 9] = [" ", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
 
+pub const BIG_ROWS: u16 = 5;
+
+/// A number that can be read from across a desk.
+pub fn big_number(n: u32) -> Vec<Line<'static>> {
+    const DIGITS: [[&str; BIG_ROWS as usize]; 10] = [
+        ["███", "█ █", "█ █", "█ █", "███"],
+        ["  █", "  █", "  █", "  █", "  █"],
+        ["███", "  █", "███", "█  ", "███"],
+        ["███", "  █", "███", "  █", "███"],
+        ["█ █", "█ █", "███", "  █", "  █"],
+        ["███", "█  ", "███", "  █", "███"],
+        ["███", "█  ", "███", "█ █", "███"],
+        ["███", "  █", "  █", "  █", "  █"],
+        ["███", "█ █", "███", "█ █", "███"],
+        ["███", "█ █", "███", "  █", "███"],
+    ];
+    // Every cell doubled, because cells are about twice as high as they are wide.
+    let digits: Vec<usize> = n
+        .to_string()
+        .bytes()
+        .map(|b| usize::from(b - b'0'))
+        .collect();
+    let row = |y: usize| {
+        let parts: Vec<&str> = digits.iter().map(|d| DIGITS[*d][y]).collect();
+        let row = parts.join(" ");
+        Line::from(row.chars().flat_map(|c| [c, c]).collect::<String>())
+    };
+    (0..usize::from(BIG_ROWS)).map(row).collect()
+}
+
 /// Where a level lies between two limits, within 0..=1.
 pub fn db_to_ratio(db: f32, min_db: f32, max_db: f32) -> f64 {
     let [db, min_db, max_db] = [db, min_db, max_db].map(f64::from);
@@ -268,6 +298,17 @@ mod tests {
         let (lines, _) = draw(SpectrumBars { spectrum: &narrow }, 81, 2);
         assert_eq!(lines[0].trim_end().chars().count(), 21 * 3 + 2);
         assert_eq!(lines[1].find("10k"), Some(69));
+    }
+
+    #[test]
+    fn big_numbers() {
+        let lines = big_number(10)
+            .iter()
+            .map(Line::to_string)
+            .collect::<Vec<_>>();
+        assert_eq!(lines.len(), 5);
+        assert_eq!(lines[0], "    ██  ██████");
+        assert_eq!(lines[1], "    ██  ██  ██");
     }
 
     #[test]

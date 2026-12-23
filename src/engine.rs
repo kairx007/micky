@@ -1,5 +1,6 @@
 //! Owns the audio on its own thread, so that a slow terminal cannot cost any audio.
 
+use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -8,9 +9,14 @@ use crate::analysis::levels::LevelMeter;
 use crate::capture::multi::MultiRecorder;
 use crate::devices::AudioBackend;
 use crate::dsp::spectrum::LiveSpectrum;
-use crate::permission;
+use crate::error::{MickyError, Result};
+use crate::guided::{Advance, GuidedTest, TestPlan, TestProgress, build_session};
 use crate::take::{TakeFile, TakeRequest, TakeTrack};
-use crate::types::{LevelReading, MicInfo, PermissionStatus, Spectrum, StreamState, ZeroCause};
+use crate::types::{
+    LevelReading, MicInfo, PermissionStatus, Preset, SessionRecord, Spectrum, StreamState,
+    ZeroCause,
+};
+use crate::{history, paths, permission};
 
 /// Name of the engine's thread.
 pub const THREAD: &str = "engine";
@@ -30,7 +36,14 @@ pub enum EngineCmd {
     StartTake(TakeRequest),
     /// Finish the files and close the mics.
     StopTake,
-    /// Close all mics. A running take is finished first.
+    /// Open these mics, instead of any that are open, and run the guided test.
+    StartTest {
+        mics: Vec<MicInfo>,
+        preset: Preset,
+    },
+    /// End the test and delete what there is of it. Answered with `Stopped`.
+    CancelTest,
+    /// Close all mics. A running take is finished first, a running test is cancelled.
     Stop,
     Quit,
 }
@@ -47,6 +60,11 @@ pub enum EngineEvent {
     Error(String),
     TakeStarted,
     TakeFinished(Vec<TakeFile>),
+    /// Takes the place of `Live` during a test.
+    Test(TestProgress),
+    TestFinished(Box<SessionRecord>),
+    /// The mics are closed and nothing was saved.
+    TestFailed(String),
     /// All mics are closed: after `Stop`, or because none could be opened.
     Stopped,
 }
@@ -66,6 +84,16 @@ pub struct EngineCore {
     backend: Box<dyn AudioBackend>,
     permission: fn() -> PermissionStatus,
     monitor: Option<Monitor>,
+    /// Where sessions are saved; micky's usual place if `None`.
+    data_dir: Option<PathBuf>,
+    plan: TestPlan,
+    analysis: Option<Analysis>,
+}
+
+/// A finished test being measured on a thread of its own.
+struct Analysis {
+    thread: JoinHandle<Result<SessionRecord>>,
+    dir: PathBuf,
 }
 
 struct Monitor {
@@ -74,6 +102,7 @@ struct Monitor {
     tracks: Vec<Track>,
     /// The files of each mic while recording, otherwise empty.
     take: Vec<TakeTrack>,
+    test: Option<GuidedTest>,
     steps: u32,
 }
 
@@ -93,6 +122,18 @@ impl EngineCore {
             backend,
             permission,
             monitor: None,
+            data_dir: None,
+            plan: TestPlan::default(),
+            analysis: None,
+        }
+    }
+
+    /// Saves sessions somewhere else, or follows another plan.
+    pub fn with(self, data_dir: PathBuf, plan: TestPlan) -> Self {
+        EngineCore {
+            data_dir: Some(data_dir),
+            plan,
+            ..self
         }
     }
 
@@ -106,7 +147,8 @@ impl EngineCore {
             }
             EngineCmd::StartTake(request) => self.start_take(&request),
             EngineCmd::StopTake => self.close(),
-            EngineCmd::Stop | EngineCmd::Quit => {
+            EngineCmd::StartTest { mics, preset } => self.start_test(&mics, preset),
+            EngineCmd::CancelTest | EngineCmd::Stop | EngineCmd::Quit => {
                 let mut events = self.close();
                 events.push(EngineEvent::Stopped);
                 events
@@ -126,8 +168,13 @@ impl EngineCore {
         events
     }
 
-    /// Closes all mics. A take is finished with everything they delivered.
+    /// Closes all mics. A take is finished with everything they delivered, a test is deleted.
     fn close(&mut self) -> Vec<EngineEvent> {
+        if let Some(analysis) = self.analysis.take() {
+            // It has to end first, or it would go on writing files.
+            let _ = analysis.thread.join();
+            let _ = std::fs::remove_dir_all(analysis.dir);
+        }
         let Some(mut monitor) = self.monitor.take() else {
             return vec![];
         };
@@ -168,6 +215,66 @@ impl EngineCore {
         events
     }
 
+    fn start_test(&mut self, mics: &[MicInfo], preset: Preset) -> Vec<EngineEvent> {
+        let mut events = self.close();
+        for event in self.open(mics) {
+            match event {
+                EngineEvent::Error(message) => events.push(EngineEvent::TestFailed(message)),
+                EngineEvent::Stopped => {}
+                other => events.push(other),
+            }
+        }
+        if let Some(monitor) = &mut self.monitor {
+            monitor.recorder.keep_audio(true);
+            monitor.test = Some(GuidedTest::new(self.plan.clone(), preset));
+        }
+        events
+    }
+
+    /// Closes the mics and leaves the measuring to another thread.
+    fn finish_test(&mut self, monitor: Monitor, test: GuidedTest) -> Vec<EngineEvent> {
+        let recordings = monitor.recorder.stop();
+        let root = self.data_dir.clone().map_or_else(paths::data_dir, Ok);
+        let started = root.and_then(|root| {
+            let dir = history::new_session(&root)?;
+            Ok((root, dir))
+        });
+        let (root, dir) = match started {
+            Ok(places) => places,
+            Err(e) => {
+                return vec![EngineEvent::TestFailed(format!(
+                    "cannot save the test: {e}"
+                ))];
+            }
+        };
+        let (cuts, preset, permission) = (test.cuts(), test.preset, (self.permission)());
+        let session_dir = dir.clone();
+        let thread = std::thread::spawn(move || {
+            let session = build_session(recordings, &cuts, preset, permission, &session_dir)?;
+            history::save(&root, &session)?;
+            Ok(session)
+        });
+        self.analysis = Some(Analysis { thread, dir });
+        vec![EngineEvent::Test(test.progress(vec![]))]
+    }
+
+    fn poll_analysis(&mut self) -> Vec<EngineEvent> {
+        let Some(analysis) = self.analysis.take_if(|a| a.thread.is_finished()) else {
+            return vec![];
+        };
+        let result = analysis
+            .thread
+            .join()
+            .unwrap_or_else(|_| Err(MickyError::Other("measuring the recordings failed".into())));
+        vec![match result {
+            Ok(session) => EngineEvent::TestFinished(Box::new(session)),
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(analysis.dir);
+                EngineEvent::TestFailed(e.to_string())
+            }
+        }]
+    }
+
     /// Everything must be closed already: a mic must not be opened twice.
     fn open(&mut self, mics: &[MicInfo]) -> Vec<EngineEvent> {
         match MultiRecorder::start(self.backend.as_ref(), mics) {
@@ -179,6 +286,7 @@ impl EngineCore {
                     mics,
                     recorder,
                     take: vec![],
+                    test: None,
                     steps: 0,
                 });
                 failed
@@ -196,13 +304,34 @@ impl EngineCore {
     /// Reads all open mics once. Call it about every 20 ms.
     pub fn step(&mut self) -> Vec<EngineEvent> {
         let Some(monitor) = &mut self.monitor else {
-            return vec![];
+            return self.poll_analysis();
         };
         let mut events = monitor.poll();
+        let test = monitor.test.as_mut();
+        match test.map(|test| test.advance(&monitor.recorder)) {
+            None | Some(Advance::Running) => {}
+            Some(Advance::Failed(why)) => {
+                self.monitor = None;
+                events.push(EngineEvent::TestFailed(why.into()));
+                return events;
+            }
+            Some(Advance::Done) => {
+                if let Some(mut monitor) = self.monitor.take()
+                    && let Some(test) = monitor.test.take()
+                {
+                    events.extend(self.finish_test(monitor, test));
+                }
+                return events;
+            }
+        }
         monitor.steps += 1;
         if monitor.steps == LIVE_EVERY {
             monitor.steps = 0;
-            events.push(EngineEvent::Live(monitor.readings(self.permission)));
+            let live = monitor.readings(self.permission);
+            events.push(match &monitor.test {
+                Some(test) => EngineEvent::Test(test.progress(live)),
+                None => EngineEvent::Live(live),
+            });
         }
         events
     }
@@ -820,6 +949,207 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         panic!("nothing happened within 5 s");
+    }
+
+    use crate::analysis::analyse_mic;
+    use crate::guided::TestStep;
+    use crate::guided::tests::{heard, short_plan};
+    use crate::synth::mix;
+    use crate::types::MicId;
+
+    /// Starts a test on mics that hear the given audio.
+    fn test(
+        audio: Vec<(&str, Vec<f32>)>,
+        permission: fn() -> PermissionStatus,
+    ) -> (FakeBackend, EngineCore, TempDir) {
+        let mics = audio.into_iter();
+        let mics = mics.map(|(name, audio)| (mic(name, name, Transport::Usb), audio));
+        let (fake, mics, engine) = core(FakeBackend::new(mics.collect()), permission);
+        let dir = TempDir::new();
+        let mut engine = engine.with(dir.path().into(), short_plan());
+        let preset = Preset::Natural;
+        assert_eq!(engine.handle(EngineCmd::StartTest { mics, preset }), []);
+        (fake, engine, dir)
+    }
+
+    /// Runs until an event other than progress, or until `until` begins.
+    fn run_test(
+        fake: &FakeBackend,
+        core: &mut EngineCore,
+        until: Option<TestStep>,
+    ) -> Option<EngineEvent> {
+        for _ in 0..3_000 {
+            fake.pump(960);
+            for event in core.step() {
+                match event {
+                    EngineEvent::Test(p) if Some(p.step) == until => return None,
+                    EngineEvent::Test(p) if p.step == TestStep::Analysing => {
+                        assert!(!fake.is_open(0), "mics close before measuring");
+                    }
+                    EngineEvent::Test(_) => {}
+                    other => return Some(other),
+                }
+            }
+            if core.analysis.is_some() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        panic!("the test never ended");
+    }
+
+    fn finished(event: Option<EngineEvent>) -> SessionRecord {
+        match event {
+            Some(EngineEvent::TestFinished(session)) => *session,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn sessions(dir: &TempDir) -> usize {
+        std::fs::read_dir(dir.path().join("sessions")).map_or(0, Iterator::count)
+    }
+
+    #[test]
+    fn a_guided_test_picks_the_clean_mic_and_saves() {
+        let (fake, mut core, dir) = test(
+            vec![
+                ("Noisy", heard(-25.0, -42.0, 48_000, 1)),
+                ("Clean", heard(-25.0, -65.0, 48_000, 2)),
+            ],
+            authorized,
+        );
+        let session = finished(run_test(&fake, &mut core, None));
+        assert_eq!(session.suggestion.pick, Some(MicId("Clean".into())));
+        for (mic, noise_db, seed) in [(0, -42.0, 1), (1, -65.0, 2)] {
+            // Exactly what the plan says, because the fakes deliver on the sample.
+            let x = heard(-25.0, noise_db, 48_000, seed);
+            let want = analyse_mic(&x[24_000..144_000], &x[168_000..312_000], 48_000, 0);
+            assert_eq!(session.mics[mic].metrics, want);
+        }
+        let saved = dir
+            .path()
+            .join("sessions")
+            .join(&session.id)
+            .join("session.json");
+        let saved: SessionRecord = serde_json::from_slice(&std::fs::read(saved).unwrap()).unwrap();
+        assert_eq!(saved, session);
+        assert_eq!(core.step(), []);
+    }
+
+    #[test]
+    fn a_test_can_be_cancelled_at_every_step() {
+        use TestStep::*;
+        for step in [Countdown, Silence, GetReady, Speech, Analysing] {
+            let audio = vec![("A", heard(-25.0, -60.0, 48_000, 1))];
+            let (fake, mut core, dir) = test(audio, authorized);
+            assert_eq!(run_test(&fake, &mut core, Some(step)), None);
+            assert_eq!(core.handle(EngineCmd::CancelTest), [EngineEvent::Stopped]);
+            assert!(!fake.is_open(0));
+            assert_eq!((core.step(), sessions(&dir)), (vec![], 0), "{step:?}");
+        }
+    }
+
+    #[test]
+    fn a_mic_lost_while_speaking_has_no_score_and_the_test_goes_on() {
+        // The lost one is the better one and the first, which sets the pace.
+        let (fake, mut core, _dir) = test(
+            vec![
+                ("Lost", heard(-25.0, -70.0, 48_000, 1)),
+                ("Kept", heard(-25.0, -50.0, 48_000, 2)),
+            ],
+            authorized,
+        );
+        run_test(&fake, &mut core, Some(TestStep::Speech));
+        (0..100).for_each(|_| {
+            fake.pump(960);
+            core.step();
+        });
+        fake.set_state(0, StreamState::Lost);
+        let session = finished(run_test(&fake, &mut core, None));
+        let [lost, kept] = &session.mics[..] else {
+            panic!()
+        };
+        assert_eq!((lost.state, &lost.score), (StreamState::Lost, &None));
+        assert!(lost.metrics.speech_db.is_some());
+        assert!(kept.score.is_some());
+        assert_eq!(session.suggestion.pick, Some(kept.mic.id.clone()));
+    }
+
+    #[test]
+    fn losing_every_mic_ends_the_test() {
+        let (fake, mut core, dir) = test(vec![("A", vec![])], authorized);
+        run_test(&fake, &mut core, Some(TestStep::Silence));
+        fake.set_state(0, StreamState::Lost);
+        let end = run_test(&fake, &mut core, None);
+        assert!(matches!(end, Some(EngineEvent::TestFailed(_))), "{end:?}");
+        assert!(!fake.is_open(0) && sessions(&dir) == 0);
+    }
+
+    #[test]
+    fn silent_mics_are_explained_or_end_the_test() {
+        let voice = || heard(-25.0, -60.0, 48_000, 1);
+        let unknown = || PermissionStatus::Unknown;
+        let (fake, mut core, _dir) = test(vec![("Zero", vec![]), ("Fine", voice())], unknown);
+        let session = finished(run_test(&fake, &mut core, None));
+        assert_eq!(session.mics[0].zero_cause, Some(ZeroCause::MutedOrHardware));
+        assert_eq!(
+            (&session.mics[0].score, session.mics[1].zero_cause),
+            (&None, None)
+        );
+
+        let (fake, mut core, dir) = test(vec![("A", vec![]), ("B", vec![])], || {
+            PermissionStatus::Denied
+        });
+        let end = run_test(&fake, &mut core, None);
+        assert_eq!(
+            end,
+            Some(EngineEvent::TestFailed(permission::DENIED_MESSAGE.into()))
+        );
+        assert_eq!(sessions(&dir), 0);
+    }
+
+    #[test]
+    fn a_test_without_speech_is_saved_without_a_pick() {
+        let room = mix(&[&white_noise(-60.0, 48_000, 7.0, 1)]);
+        let (fake, mut core, dir) = test(vec![("A", room)], authorized);
+        let session = finished(run_test(&fake, &mut core, None));
+        assert_eq!(
+            (session.suggestion.pick, &session.mics[0].score),
+            (None, &None)
+        );
+        assert_eq!(sessions(&dir), 1);
+    }
+
+    #[test]
+    fn a_test_that_cannot_start_or_save_says_why() {
+        let (fake, mics, core) = two();
+        let dir = TempDir::new();
+        let file = dir.path().join("file");
+        std::fs::write(&file, "x").unwrap();
+        let mut core = core.with(file, short_plan());
+        fake.fail_open(0, Some(cpal::ErrorKind::DeviceBusy));
+        fake.fail_open(1, Some(cpal::ErrorKind::DeviceBusy));
+        let start = || EngineCmd::StartTest {
+            mics: mics.clone(),
+            preset: Preset::Natural,
+        };
+        let events = core.handle(start());
+        assert!(
+            matches!(&events[..], [EngineEvent::TestFailed(_)]),
+            "{events:?}"
+        );
+
+        fake.fail_open(1, None);
+        let events = core.handle(start());
+        assert!(
+            matches!(&events[..], [EngineEvent::MicFailed { .. }]),
+            "{events:?}"
+        );
+        match run_test(&fake, &mut core, None) {
+            Some(EngineEvent::TestFailed(m)) => {
+                assert!(m.starts_with("cannot save the test"), "{m}")
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

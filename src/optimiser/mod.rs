@@ -100,8 +100,6 @@ pub(crate) mod tests {
     use crate::synth::{is_voiced, mix, silence, sine, voice_like, white_noise};
     use presets::{params, tune};
 
-    const PRESETS: [Preset; 3] = [Preset::Natural, Preset::ClearVoice, Preset::NoisyRoom];
-
     /// A voice in a noisy, humming room, and the tuning measured from it.
     fn recording(voice_db: f32, noise_db: f32, rate: u32) -> (Vec<f32>, MicTuning) {
         let room = |secs, seed| {
@@ -130,7 +128,7 @@ pub(crate) mod tests {
 
     #[test]
     fn presets_reach_their_targets() {
-        for preset in PRESETS {
+        for preset in Preset::ALL {
             for (voice, noise, rate) in [(-32.0, -62.0, 48_000), (-14.0, -40.0, 44_100)] {
                 let (x, tuning) = recording(voice, noise, rate);
                 let y = optimise(&x, rate, preset, &tuning).unwrap();
@@ -196,7 +194,7 @@ pub(crate) mod tests {
     #[test]
     fn the_chain_does_not_depend_on_block_size() {
         let (x, tuning) = recording(-20.0, -50.0, CHAIN_RATE);
-        for preset in PRESETS {
+        for preset in Preset::ALL {
             assert_any_block_size(|| Chain::new(preset, &tuning), &x[..CHAIN_RATE as usize]);
         }
     }
@@ -212,7 +210,7 @@ pub(crate) mod tests {
         x[1_000] = f32::NAN;
         x[2_000] = f32::INFINITY;
         x[3_000] = f32::MAX;
-        for preset in PRESETS {
+        for preset in Preset::ALL {
             let y = optimise(&x, CHAIN_RATE, preset, &tuning).unwrap();
             assert!(y.iter().all(|s| s.is_finite() && s.abs() <= 0.9));
             // It recovers.

@@ -110,13 +110,14 @@ pub fn draw(app: &App, frame: &mut Frame) {
     }
     frame.render_widget(footer_line(app.screen, footer.width as usize), footer);
     if app.show_help {
-        screens::help::draw(frame, area);
+        screens::help::draw(app.screen, frame, area);
     }
 }
 
 fn draw_body(app: &App, frame: &mut Frame, area: Rect) {
     match app.screen {
         Screen::Live => screens::live::draw(app, frame, area),
+        Screen::Test => screens::test::draw(app, frame, area),
         _ => screens::devices::draw(app, frame, area),
     }
 }
@@ -221,7 +222,7 @@ pub(crate) mod tests {
     fn header_message_and_footer_are_in_place() {
         for (width, height) in [(80, 24), (120, 40), (60, 16)] {
             let mut app = ready();
-            press(&mut app, '3');
+            press(&mut app, '6');
             let lines = render(&app, width, height);
             assert_eq!(
                 lines[0],
@@ -250,17 +251,20 @@ pub(crate) mod tests {
             theme::TAB_CURRENT.add_modifier
         );
         assert!(style_at("Devices").add_modifier.is_empty());
-        assert_eq!(style_at("Test").fg, theme::DIMMED.fg);
+        assert_eq!(style_at("History").fg, theme::DIMMED.fg);
     }
 
     #[test]
     fn help_covers_the_screen_completely() {
         let mut app = ready();
         press(&mut app, '?');
-        for (width, height) in [(80, 24), (60, 16)] {
-            let text = render(&app, width, height).join("\n");
-            for (_, key, what) in KEYS {
-                assert!(text.contains(&format!("{key:<9}{what}")), "{key}:\n{text}");
+        for screen in Screen::ALL {
+            app.screen = screen;
+            for (width, height) in [(80, 24), (60, 16)] {
+                let text = render(&app, width, height).join("\n");
+                for (_, key, what) in KEYS.iter().filter(|k| k.0.is_none_or(|s| s == screen)) {
+                    assert!(text.contains(&format!("{key:<9}{what}")), "{key}:\n{text}");
+                }
             }
         }
     }
@@ -280,7 +284,7 @@ pub(crate) mod tests {
         app.message = Some("x".repeat(300));
         for help in [false, true] {
             app.show_help = help;
-            for screen in [Screen::Devices, Screen::Live] {
+            for screen in Screen::ALL {
                 app.screen = screen;
                 for width in (1..=64).chain([80, 300]) {
                     for height in (1..=20).chain([60]) {
