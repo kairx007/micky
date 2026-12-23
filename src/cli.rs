@@ -1,15 +1,20 @@
 //! Command line types and handlers.
 
 use std::io::Write;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use clap::{CommandFactory, Parser, Subcommand};
 
-use crate::capture::{MicCapture, is_all_zero};
+use crate::capture::clock::fit_clock;
+use crate::capture::is_all_zero;
+use crate::capture::multi::MultiRecorder;
 use crate::devices::{AudioBackend, CpalBackend, find_mic, visible};
 use crate::error::{MickyError, Result};
+use crate::paths::slugs;
 use crate::permission;
-use crate::types::{MicInfo, PermissionStatus, StreamState, ZeroCause};
+use crate::types::{MicInfo, PermissionStatus, Recording, StreamState, ZeroCause};
+use crate::wav::write_wav;
 
 const POLL: Duration = Duration::from_millis(20);
 /// How long the user gets to answer the macOS permission prompt.
@@ -35,10 +40,13 @@ pub enum Command {
     /// Record briefly and report what arrived, for testing
     #[command(hide = true)]
     Capture {
-        /// Id or part of the name; the default mic if left out
-        mic: Option<String>,
+        /// Ids or parts of names; the default mic if left out
+        mics: Vec<String>,
         #[arg(long, default_value_t = 5.0, value_parser = seconds)]
         seconds: f32,
+        /// Save a WAV per mic here, replacing earlier ones
+        #[arg(long, value_name = "DIR")]
+        out: Option<PathBuf>,
     },
 }
 
@@ -53,8 +61,17 @@ pub fn run(cli: Cli) -> Result<()> {
     let (out, err) = (&mut std::io::stdout(), &mut std::io::stderr());
     match cli.command {
         Some(Command::List { all }) => list(&CpalBackend, all, out, err),
-        Some(Command::Capture { mic, seconds }) => {
-            capture(&CpalBackend, mic.as_deref(), seconds, out)
+        Some(Command::Capture {
+            mics,
+            seconds,
+            out: out_dir,
+        }) => {
+            let options = CaptureOptions {
+                mics,
+                length: Duration::from_secs_f32(seconds),
+                out_dir,
+            };
+            capture(&CpalBackend, permission::status, &options, out, err)
         }
         None => Ok(Cli::command().print_help()?),
     }
@@ -117,51 +134,111 @@ fn write_table(mics: &[MicInfo], out: &mut dyn Write) -> std::io::Result<()> {
     Ok(())
 }
 
+struct CaptureOptions {
+    mics: Vec<String>,
+    length: Duration,
+    out_dir: Option<PathBuf>,
+}
+
 fn capture(
     backend: &dyn AudioBackend,
-    query: Option<&str>,
-    seconds: f32,
+    permission: fn() -> PermissionStatus,
+    options: &CaptureOptions,
     out: &mut dyn Write,
+    err: &mut dyn Write,
 ) -> Result<()> {
-    let mics = backend.list()?.mics;
-    let mic = match query {
-        Some(query) => find_mic(&mics, query)?,
-        None => default_mic(&mics)?,
-    };
-    let status = permission::status();
+    let mics = choose_mics(&backend.list()?.mics, &options.mics)?;
+    let status = permission();
     writeln!(out, "permission: {status:?}")?;
-    let mut capture = backend.open(&mic)?;
+    let (mut recorder, failed) = MultiRecorder::start(backend, &mics)?;
+    for (mic, e) in &failed {
+        writeln!(err, "micky: {} did not open: {e}", mic.name)?;
+    }
     if status == PermissionStatus::NotDetermined {
         writeln!(out, "waiting for you to answer the macOS prompt")?;
-        wait_for_permission(&mut capture)?;
+        wait_for_permission(&mut recorder, permission)?;
     }
 
-    let samples = record(&mut capture, Duration::from_secs_f32(seconds));
-    let (mic, source) = (&capture.mic, &capture.source);
-    writeln!(
-        out,
-        "{}: {} frames at {} Hz = {:.3} s, {} dropped, {} xruns, RMS {:.1} dBFS, {:?}",
-        mic.name,
-        samples.len(),
-        mic.sample_rate,
-        samples.len() as f64 / f64::from(mic.sample_rate),
-        source.dropped_frames(),
-        source.xruns(),
-        rms_db(&samples),
-        source.state(),
-    )?;
-    if samples.is_empty() {
-        return Err(MickyError::Other(format!("{}: no audio arrived", mic.name)));
+    record(&mut recorder, options.length);
+    let xruns: Vec<u32> = (0..recorder.mics().len())
+        .map(|i| recorder.xruns(i))
+        .collect();
+    let recordings = recorder.stop();
+    for (recording, xruns) in recordings.iter().zip(xruns) {
+        report(recording, xruns, out)?;
     }
-    if is_all_zero(&samples, mic.sample_rate) {
-        // Asked again, because the user may have just answered the prompt.
-        let cause = permission::diagnose_zeros(permission::status(), mic.transport, false);
+    if recordings.iter().all(|r| r.samples.is_empty()) {
+        return Err(MickyError::Other("no audio arrived".into()));
+    }
+
+    // Asked again, because the user may have just answered the prompt.
+    let status = permission();
+    for recording in &recordings {
+        let mic = &recording.mic;
+        if !is_all_zero(&recording.samples, mic.sample_rate) {
+            continue;
+        }
+        let other_has_signal = recordings.iter().any(|r| {
+            r.mic.id != mic.id
+                && !r.mic.transport.is_virtual()
+                && r.samples.iter().any(|s| *s != 0.0)
+        });
+        let cause = permission::diagnose_zeros(status, mic.transport, other_has_signal);
         if cause == ZeroCause::PermissionDenied {
             return Err(MickyError::PermissionDenied);
         }
-        writeln!(out, "all zero: {}", permission::zero_message(cause))?;
+        let message = permission::zero_message(cause);
+        writeln!(out, "{}: all zero. {message}", mic.name)?;
+    }
+
+    if let Some(dir) = &options.out_dir {
+        std::fs::create_dir_all(dir)?;
+        let names = slugs(recordings.iter().map(|r| r.mic.name.as_str()));
+        for (recording, name) in recordings.iter().zip(names) {
+            let path = dir.join(name).with_extension("wav");
+            write_wav(&path, &recording.samples, recording.sample_rate())?;
+            writeln!(out, "wrote {}", path.display())?;
+        }
     }
     Ok(())
+}
+
+fn report(recording: &Recording, xruns: u32, out: &mut dyn Write) -> Result<()> {
+    let nominal = f64::from(recording.sample_rate());
+    let frames = recording.samples.len();
+    let clock = fit_clock(&recording.marks, recording.sample_rate());
+    let rate = if clock.reliable {
+        let ppm = (clock.rate_hz / nominal - 1.0) * 1e6;
+        format!("measured {:.3} Hz ({ppm:+.1} ppm)", clock.rate_hz)
+    } else {
+        "rate not measured (needs 5 s or more)".into()
+    };
+    writeln!(
+        out,
+        "{}: {frames} frames at {nominal} Hz = {:.3} s, {rate}, {} dropped, {xruns} xruns, \
+         RMS {:.1} dBFS, {:?}",
+        recording.mic.name,
+        frames as f64 / nominal,
+        recording.dropped_frames,
+        rms_db(&recording.samples),
+        recording.state,
+    )?;
+    Ok(())
+}
+
+/// Resolves each query, or picks the default mic if there are none. A mic named twice is used once.
+fn choose_mics(mics: &[MicInfo], queries: &[String]) -> Result<Vec<MicInfo>> {
+    if queries.is_empty() {
+        return Ok(vec![default_mic(mics)?]);
+    }
+    let mut chosen: Vec<MicInfo> = Vec::new();
+    for query in queries {
+        let mic = find_mic(mics, query)?;
+        if chosen.iter().all(|c| c.id != mic.id) {
+            chosen.push(mic);
+        }
+    }
+    Ok(chosen)
 }
 
 fn default_mic(mics: &[MicInfo]) -> Result<MicInfo> {
@@ -170,44 +247,48 @@ fn default_mic(mics: &[MicInfo]) -> Result<MicInfo> {
 }
 
 /// Until the first non-zero sample, a refusal, or the end of `PERMISSION_WAIT`.
-fn wait_for_permission(capture: &mut MicCapture) -> Result<()> {
+fn wait_for_permission(
+    recorder: &mut MultiRecorder,
+    permission: fn() -> PermissionStatus,
+) -> Result<()> {
+    recorder.keep_audio(false);
     let start = Instant::now();
-    let (mut audio, mut marks) = (Vec::new(), Vec::new());
+    let mut signal = false;
     while start.elapsed() < PERMISSION_WAIT {
-        audio.clear();
-        marks.clear();
-        capture.source.drain(&mut audio, &mut marks);
-        if audio.iter().any(|s| *s != 0.0) {
+        recorder.poll(&mut |_, new| signal |= new.iter().any(|s| *s != 0.0));
+        if signal {
             break;
         }
-        permission::check(permission::status())?;
+        permission::check(permission())?;
         std::thread::sleep(POLL);
     }
     Ok(())
 }
 
-/// Records for `length` of wall time, counted from the first audio, so that the number of frames
-/// shows whether the mic really delivered everything.
-fn record(capture: &mut MicCapture, length: Duration) -> Vec<f32> {
-    let (mut audio, mut marks) = (Vec::new(), Vec::new());
-    // Audio queued while waiting for the prompt does not belong to the recording.
-    capture.source.drain(&mut audio, &mut marks);
-    audio.clear();
-    let opened = Instant::now();
-    let mut first_audio = None;
-    while capture.source.state() == StreamState::Running {
-        capture.source.drain(&mut audio, &mut marks);
-        if first_audio.is_none() && !audio.is_empty() {
-            first_audio = Some(Instant::now());
+/// Records for `length` of wall time, counted from when every running mic has delivered audio, so
+/// that the number of frames shows whether the mics really delivered everything.
+fn record(recorder: &mut MultiRecorder, length: Duration) {
+    recorder.keep_audio(true);
+    let begun = Instant::now();
+    let mut all_started = None;
+    loop {
+        recorder.poll(&mut |_, _| {});
+        let states = recorder.states();
+        let running = |i: usize| states[i] == StreamState::Running;
+        if !(0..states.len()).any(running) {
+            break;
         }
-        match first_audio {
-            Some(start) if start.elapsed() >= length => break,
-            None if opened.elapsed() >= START_WAIT => break,
-            _ => std::thread::sleep(POLL),
+        if all_started.is_none()
+            && ((0..states.len()).all(|i| !running(i) || recorder.frames(i) > 0)
+                || begun.elapsed() >= START_WAIT)
+        {
+            all_started = Some(Instant::now());
         }
+        if all_started.is_some_and(|start| start.elapsed() >= length) {
+            break;
+        }
+        std::thread::sleep(POLL);
     }
-    capture.source.drain(&mut audio, &mut marks);
-    audio
 }
 
 fn rms_db(x: &[f32]) -> f64 {
@@ -218,9 +299,14 @@ fn rms_db(x: &[f32]) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::capture::MicCapture;
+    use crate::capture::fake::FakeBackend;
     use crate::devices::DeviceList;
     use crate::devices::tests::mic;
+    use crate::synth::white_noise;
+    use crate::testing::TempDir;
     use crate::types::Transport;
+    use crate::wav::read_wav;
 
     struct Fixed(Vec<MicInfo>);
 
@@ -303,6 +389,113 @@ mod tests {
         list(&Broken, false, &mut out, &mut err).unwrap();
         assert_eq!(out, b"No microphones found.\n");
         assert_eq!(err, b"micky: skipping Dock: no format\n");
+    }
+
+    /// Runs `capture` on fakes that deliver audio four times faster than real time. Audio follows
+    /// the clock, not the number of sleeps, so a slow machine gets the same amount.
+    fn capture_fakes(
+        mics: Vec<(MicInfo, Vec<f32>)>,
+        permission: fn() -> PermissionStatus,
+        queries: &[&str],
+        out_dir: Option<&std::path::Path>,
+    ) -> (Result<()>, String) {
+        let fake = FakeBackend::new(mics);
+        let pump = fake.clone();
+        let done = std::sync::Arc::new(());
+        let running = std::sync::Arc::downgrade(&done);
+        let pumping = std::thread::spawn(move || {
+            let start = Instant::now();
+            let mut pumped = 0;
+            while running.strong_count() > 0 {
+                let due = (start.elapsed().as_secs_f64() * 4.0 * 48_000.0) as u64;
+                // Less than the rings hold, even after a long stall.
+                let step = (due - pumped).min(48_000);
+                pump.pump(step);
+                pumped += step;
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let options = CaptureOptions {
+            mics: queries.iter().map(|q| q.to_string()).collect(),
+            length: Duration::from_millis(400),
+            out_dir: out_dir.map(Into::into),
+        };
+        let mut out = Vec::new();
+        let result = capture(&fake, permission, &options, &mut out, &mut Vec::new());
+        drop(done);
+        pumping.join().unwrap();
+        (result, String::from_utf8(out).unwrap())
+    }
+
+    fn noise(seed: u64) -> Vec<f32> {
+        white_noise(-20.0, 48_000, 10.0, seed)
+    }
+
+    #[test]
+    fn capture_writes_one_wav_per_mic() {
+        let dir = TempDir::new();
+        let dest = dir.path().join("new/folder");
+        let mics = vec![
+            (mic("a", "USB Mic", Transport::Usb), noise(1)),
+            (mic("b", "USB Mic", Transport::Usb), noise(2)),
+        ];
+        let (result, out) = capture_fakes(
+            mics,
+            || PermissionStatus::Authorized,
+            &["a", "b", "a"],
+            Some(&dest),
+        );
+        result.unwrap();
+        assert_eq!(out.matches("0 dropped").count(), 2, "{out}");
+        for (file, seed) in [("usb-mic.wav", 1), ("usb-mic-2.wav", 2)] {
+            let (samples, rate) = read_wav(&dest.join(file)).unwrap();
+            assert_eq!(rate, 48_000);
+            // The recording starts a little after the mic does.
+            let all = noise(seed);
+            let start = all.windows(8).position(|w| *w == samples[..8]).unwrap();
+            let end = all.len().min(start + samples.len());
+            assert_eq!(samples[..end - start], all[start..end]);
+        }
+    }
+
+    #[test]
+    fn silent_mics_are_explained() {
+        let silent = |t| (mic("s", "Silent", t), vec![]);
+        let working = (mic("w", "Working", Transport::BuiltIn), noise(1));
+        let denied = || PermissionStatus::Unknown;
+
+        let (result, _) = capture_fakes(vec![silent(Transport::Usb)], denied, &[], None);
+        assert_eq!(result.unwrap_err().exit_code(), 3);
+
+        let both = vec![silent(Transport::Usb), working];
+        let (result, out) = capture_fakes(both, denied, &["silent", "working"], None);
+        result.unwrap();
+        assert!(out.contains("Silent: all zero. The mic is on but"), "{out}");
+
+        let idle = vec![silent(Transport::Virtual)];
+        let (result, out) = capture_fakes(idle, denied, &[], None);
+        result.unwrap();
+        assert!(out.contains("virtual input"), "{out}");
+    }
+
+    #[test]
+    fn a_refused_prompt_ends_the_wait() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static ASKED: AtomicBool = AtomicBool::new(false);
+        let status = || match ASKED.swap(true, Ordering::Relaxed) {
+            false => PermissionStatus::NotDetermined,
+            true => PermissionStatus::Denied,
+        };
+        let mics = vec![(mic("a", "Mic", Transport::BuiltIn), vec![])];
+        let (result, out) = capture_fakes(mics, status, &[], None);
+        assert_eq!(result.unwrap_err().exit_code(), 3);
+        assert!(out.contains("answer the macOS prompt"));
+    }
+
+    #[test]
+    fn capture_needs_a_mic() {
+        let (result, _) = capture_fakes(vec![], || PermissionStatus::Authorized, &[], None);
+        assert_eq!(result.unwrap_err().exit_code(), 4);
     }
 
     #[test]
