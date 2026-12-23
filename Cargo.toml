@@ -1,9 +1,10 @@
 [package]
 name = "micky"
-version = "0.0.0"
+version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
 description = "Test, compare and optimise mics in the terminal (macOS)"
+license = "MIT"
 publish = false
 
 [dependencies]
@@ -29,6 +30,11 @@ rubato = "5"
 # debug checks stay on.
 [profile.dev]
 opt-level = 1
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
 
 [lints.rust]
 unsafe_code = "deny"
