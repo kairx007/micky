@@ -5,6 +5,7 @@ pub mod capture;
 pub mod cli;
 pub mod devices;
 pub mod dsp;
+pub mod engine;
 pub mod error;
 pub mod paths;
 pub mod permission;
