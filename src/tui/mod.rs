@@ -2,6 +2,7 @@
 
 pub mod app;
 pub mod screens;
+pub mod sound;
 pub mod theme;
 pub mod widgets;
 
@@ -17,6 +18,7 @@ use crate::devices::AudioBackend;
 use crate::engine::{self, Engine, EngineCmd};
 use crate::error::{MickyError, Result};
 use app::{Action, App, KEYS, Screen};
+use sound::Sound;
 
 const FRAME: Duration = Duration::from_millis(33);
 const MIN_SIZE: (u16, u16) = (60, 16);
@@ -48,14 +50,17 @@ pub fn run(backend: Box<dyn AudioBackend>) -> Result<()> {
     let mut terminal = ratatui::try_init()?;
     leave_engine_panics_to_run();
     let mut app = App::new();
+    let mut sound = Sound::default();
     engine.send(EngineCmd::Refresh);
     loop {
         for event in engine.try_events() {
             let actions = app.on_event(event);
-            if perform(actions, &engine) {
+            if perform(actions, &engine, &mut sound) {
                 return Ok(());
             }
         }
+        let actions = sound.update(&mut app);
+        perform(actions, &engine, &mut sound);
         if let Some(why) = engine.failure() {
             let message = format!("the audio engine stopped working: {why}");
             return Err(MickyError::Other(message));
@@ -67,7 +72,7 @@ pub fn run(backend: Box<dyn AudioBackend>) -> Result<()> {
             wait = Duration::ZERO;
             if let Event::Key(key) = event::read()?
                 && key.is_press()
-                && perform(app.on_key(key), &engine)
+                && perform(app.on_key(key), &engine, &mut sound)
             {
                 return Ok(());
             }
@@ -76,12 +81,15 @@ pub fn run(backend: Box<dyn AudioBackend>) -> Result<()> {
 }
 
 /// Returns true when it is time to quit.
-fn perform(actions: Vec<Action>, engine: &Engine) -> bool {
+fn perform(actions: Vec<Action>, engine: &Engine, sound: &mut Sound) -> bool {
     for action in actions {
         match action {
             Action::None => {}
             Action::Quit => return true,
             Action::Send(cmd) => engine.send(cmd),
+            Action::Load(session) => sound.load(*session),
+            Action::CloseSound => sound.close(),
+            Action::Player(cmd) => sound.control(cmd),
         }
     }
     false
@@ -118,6 +126,7 @@ fn draw_body(app: &App, frame: &mut Frame, area: Rect) {
     match app.screen {
         Screen::Live => screens::live::draw(app, frame, area),
         Screen::Compare => screens::compare::draw(app, frame, area),
+        Screen::Listen => screens::listen::draw(app, frame, area),
         Screen::Test => screens::test::draw(app, frame, area),
         _ => screens::devices::draw(app, frame, area),
     }

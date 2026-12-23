@@ -22,14 +22,22 @@ const MIN_CHART_ROWS: u16 = 6;
 /// The mics of a session, the suggested one first and then by score. Mics without a score come
 /// last.
 pub fn ranked(session: &SessionRecord) -> Vec<&MicResult> {
-    let mut mics: Vec<&MicResult> = session.mics.iter().collect();
+    let order = ranked_positions(session).into_iter();
+    order.map(|i| &session.mics[i]).collect()
+}
+
+/// The same as positions in `SessionRecord::mics`.
+pub fn ranked_positions(session: &SessionRecord) -> Vec<usize> {
+    let mics = &session.mics;
+    let mut order: Vec<usize> = (0..mics.len()).collect();
     let total = |m: &MicResult| m.score.as_ref().map_or(-1.0, |s| s.total);
     let is_pick = |m: &MicResult| session.suggestion.pick.as_ref() == Some(&m.mic.id);
-    mics.sort_by(|a, b| {
+    order.sort_by(|a, b| {
+        let (a, b) = (&mics[*a], &mics[*b]);
         let by_score = total(b).total_cmp(&total(a));
         is_pick(b).cmp(&is_pick(a)).then(by_score)
     });
-    mics
+    order
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
