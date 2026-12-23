@@ -59,13 +59,13 @@ Each phase file stands alone: goal, what it depends on, its issues, files touche
 ## GitHub and commits
 - Create `kairx007/micky` as a **private** repo, then 6 milestones and the 22 issues above, each with a done checklist.
 - One branch per issue, small commits, and one pull request that closes the issue. The first commit holds this plan and `phases/`.
-- You merge pull requests, unless you tell me to merge once checks pass.
+- The coordinator merges each pull request once its checks pass.
 - Voice recordings stay in `~/Library/Application Support/micky/` and are never committed.
 
 ## Agents in herdr
-- I do Phase 1 alone, because everything else builds on its shared types.
-- Then three Claude agents work side by side on Phases 2, 3 and 4, each in its own herdr pane and git worktree.
-- I review and test their work, then do Phases 5 and 6, where the parts join.
+- **Planner:** writes the phase files and issue text.
+- **Executor:** writes the code, one issue at a time, phases in order.
+- **Coordinator:** reviews, tests on real mics, and handles GitHub.
 
 ## Risks and testing
 - **Mic permission:** macOS grants it to the app hosting the terminal, and a refusal can look like silence. herdr may complicate this, so Phase 1 tests it first.
@@ -75,5 +75,3 @@ Each phase file stands alone: goal, what it depends on, its issues, files touche
 
 ## Decisions
 - The repo is private.
-- The coordinator merges a pull request once its checks pass.
-- Three herdr agents: planner (phase files and issue text), executor (code), coordinator (review, testing, GitHub). This replaces the "Agents in herdr" section above; phases run in order.
