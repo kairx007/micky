@@ -1,8 +1,10 @@
 //! micky: test, compare and optimise mics in the terminal.
 
+pub mod analysis;
 pub mod capture;
 pub mod cli;
 pub mod devices;
+pub mod dsp;
 pub mod error;
 pub mod paths;
 pub mod permission;

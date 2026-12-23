@@ -10,6 +10,7 @@ use crate::capture::clock::fit_clock;
 use crate::capture::is_all_zero;
 use crate::capture::multi::MultiRecorder;
 use crate::devices::{AudioBackend, CpalBackend, find_mic, visible};
+use crate::dsp::rms_db;
 use crate::error::{MickyError, Result};
 use crate::paths::slugs;
 use crate::permission;
@@ -289,11 +290,6 @@ fn record(recorder: &mut MultiRecorder, length: Duration) {
         }
         std::thread::sleep(POLL);
     }
-}
-
-fn rms_db(x: &[f32]) -> f64 {
-    let power = x.iter().map(|s| f64::from(*s).powi(2)).sum::<f64>() / x.len().max(1) as f64;
-    (10.0 * power.log10()).max(-120.0)
 }
 
 #[cfg(test)]
