@@ -8,6 +8,8 @@ const BURST_SECS: f64 = 0.300;
 const PAUSE_SECS: f64 = 0.150;
 const SPEECH_LOW_HZ: f64 = 100.0;
 const SPEECH_HIGH_HZ: f64 = 8_000.0;
+const PITCH_HZ: f64 = 120.0;
+const HARMONICS: u32 = 20;
 
 /// A sine starting at phase 0. The level is that of whole cycles.
 pub fn sine(freq: f32, rms_db: f32, rate: u32, secs: f32) -> Vec<f32> {
@@ -48,15 +50,38 @@ pub fn speech_like(rms_db: f32, rate: u32, secs: f32, seed: u64) -> Vec<f32> {
     let mut x = raw_noise(frames(rate, f64::from(secs)), seed);
     band_limit(&mut x, f64::from(rate));
 
+    into_bursts(&mut x, rms_db, rate);
+    to_f32(&x)
+}
+
+/// Vowel-like: a tone at 120 Hz with harmonics that grow weaker, in the same bursts as
+/// `speech_like`. Noise removal takes `speech_like` for noise, but not this.
+pub fn voice_like(rms_db: f32, rate: u32, secs: f32) -> Vec<f32> {
+    let step = TAU * PITCH_HZ / f64::from(rate);
+    let harmonics = (1..=HARMONICS).filter(|n| PITCH_HZ * f64::from(*n) < 0.45 * f64::from(rate));
+    let mut x: Vec<f64> = (0..frames(rate, f64::from(secs)))
+        .map(|i| {
+            let tones = harmonics.clone().map(f64::from);
+            tones.map(|n| (step * n * i as f64).sin() / n).sum()
+        })
+        .collect();
+    into_bursts(&mut x, rms_db, rate);
+    to_f32(&x)
+}
+
+/// Whether sample `i` of `speech_like` and `voice_like` lies in a burst.
+pub fn is_voiced(i: usize, rate: u32) -> bool {
     let burst = frames(rate, BURST_SECS);
-    let period = burst + frames(rate, PAUSE_SECS);
-    let in_burst = |i: usize| i % period < burst;
-    let bursts = x.iter().enumerate().filter(|(i, _)| in_burst(*i));
+    i % (burst + frames(rate, PAUSE_SECS)) < burst
+}
+
+/// Silences the pauses and brings the bursts to `rms_db`.
+fn into_bursts(x: &mut [f64], rms_db: f32, rate: u32) {
+    let bursts = x.iter().enumerate().filter(|(i, _)| is_voiced(*i, rate));
     let gain = gain_to(rms_db, bursts.map(|(_, s)| *s));
     for (i, s) in x.iter_mut().enumerate() {
-        *s = if in_burst(i) { *s * gain } else { 0.0 };
+        *s = if is_voiced(i, rate) { *s * gain } else { 0.0 };
     }
-    to_f32(&x)
 }
 
 fn frames(rate: u32, secs: f64) -> usize {
@@ -213,6 +238,23 @@ mod tests {
                 assert!(off.iter().all(|s| *s == 0.0));
             }
             assert_level(&loud, -20.0);
+        }
+    }
+
+    #[test]
+    fn voice_like_has_harmonics_and_the_same_bursts() {
+        for rate in RATES {
+            let x = voice_like(-20.0, rate, 3.6);
+            let part = |voiced| -> Vec<f32> {
+                let kept = (0..x.len()).filter(|i| is_voiced(*i, rate) == voiced);
+                kept.map(|i| x[i]).collect()
+            };
+            assert_level(&part(true), -20.0);
+            assert!(part(false).iter().all(|s| *s == 0.0));
+            let burst = &x[..frames(rate, 0.3)];
+            let step = tone_db(burst, rate, 120.0) - tone_db(burst, rate, 240.0);
+            assert!((step - 6.02).abs() < 0.1, "{step}");
+            assert!(tone_db(burst, rate, 180.0) < -60.0);
         }
     }
 
