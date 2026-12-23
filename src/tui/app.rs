@@ -4,7 +4,7 @@ use std::hash::{BuildHasher, Hasher, RandomState};
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-use crate::engine::{EngineCmd, EngineEvent, LIVE_PER_SEC, LiveReading};
+use crate::engine::{EngineCmd, EngineEvent, LIVE_PER_SEC, LiveReading, MicEvent};
 use crate::guided::TestProgress;
 use crate::history::Listing;
 use crate::tui::screens::compare::ranked_positions;
@@ -44,6 +44,11 @@ impl Screen {
         Screen::Listen,
         Screen::History,
     ];
+
+    /// Whether mics that come and go are shown on it.
+    pub fn watches(self) -> bool {
+        matches!(self, Screen::Devices | Screen::Live)
+    }
 
     pub fn name(self) -> &'static str {
         match self {
@@ -391,6 +396,18 @@ impl App {
     }
 
     fn go_to(&mut self, screen: Screen) -> Vec<Action> {
+        let before = self.screen;
+        let mut actions = self.change_screen(screen);
+        // Looking for mics could disturb the audio of a Bluetooth headset, so not on Listen.
+        match (before.watches(), self.screen.watches()) {
+            (true, false) => actions.insert(0, Action::Send(EngineCmd::Watch(false))),
+            (false, true) => actions.push(Action::Send(EngineCmd::Watch(true))),
+            _ => {}
+        }
+        actions
+    }
+
+    fn change_screen(&mut self, screen: Screen) -> Vec<Action> {
         if screen == self.screen {
             return vec![];
         }
@@ -453,6 +470,16 @@ impl App {
                     }
                     self.live = readings;
                 }
+            }
+            // The newest is what counts, and several would only push each other out of the line.
+            EngineEvent::MicChanged(change) => {
+                self.message = Some(match change {
+                    MicEvent::Appeared(mic) => format!("{} is connected", mic.name),
+                    MicEvent::Vanished(mic) => format!("{} was disconnected", mic.name),
+                });
+            }
+            EngineEvent::Reopened(mic) => {
+                self.message = Some(format!("{} runs again at {} Hz", mic.name, mic.sample_rate));
             }
             EngineEvent::MicFailed { message, .. } | EngineEvent::Error(message) => {
                 self.add_message(&message);
@@ -576,7 +603,8 @@ pub(crate) mod tests {
                     press(&mut app, '5');
                     assert_eq!(app.screen, Screen::Listen);
                     press(&mut app, '1');
-                    assert_eq!(press(&mut app, '6'), [Action::ListSessions]);
+                    let unwatch = Action::Send(EngineCmd::Watch(false));
+                    assert_eq!(press(&mut app, '6'), [unwatch, Action::ListSessions]);
                     assert_eq!(app.screen, Screen::History);
                 }
                 "Esc" => {
@@ -646,7 +674,8 @@ pub(crate) mod tests {
                 let cancel = Action::Send(EngineCmd::CancelTest);
                 assert_eq!(app.on_key(key(KeyCode::Esc)), [cancel]);
                 assert_eq!((&app.test, app.screen), (&TestState::Ready, Screen::Test));
-                assert_eq!(app.on_key(key(KeyCode::Esc)), []);
+                let watch = Action::Send(EngineCmd::Watch(true));
+                assert_eq!(app.on_key(key(KeyCode::Esc)), [watch]);
                 assert_eq!(app.screen, Screen::Devices);
             }
             "p" => {
@@ -832,7 +861,8 @@ pub(crate) mod tests {
         app.session = Some(session(vec![result("mac", -25.0, -60.0, false)]));
         let load = Action::Load(Box::new(app.session.clone().unwrap()));
         press(&mut app, '2');
-        assert_eq!(press(&mut app, '5'), stop());
+        let unwatch = Action::Send(EngineCmd::Watch(false));
+        assert_eq!(press(&mut app, '5'), [vec![unwatch], stop()].concat());
         assert_eq!(app.listen.status, ListenStatus::WaitingForMics);
         assert_eq!(press(&mut app, ' '), []);
         assert_eq!(app.on_event(EngineEvent::Stopped), [load]);
@@ -843,7 +873,11 @@ pub(crate) mod tests {
         assert!(
             matches!(
                 actions[..],
-                [Action::CloseSound, Action::Send(EngineCmd::Monitor(_))]
+                [
+                    Action::CloseSound,
+                    Action::Send(EngineCmd::Monitor(_)),
+                    Action::Send(EngineCmd::Watch(true))
+                ]
             ),
             "{actions:?}"
         );
@@ -853,6 +887,24 @@ pub(crate) mod tests {
         press(&mut app, '5');
         assert_eq!(press(&mut app, '4'), [Action::CloseSound]);
         assert_eq!(app.on_event(EngineEvent::Stopped), []);
+    }
+
+    #[test]
+    fn mics_that_come_and_go_are_announced() {
+        let mut app = ready();
+        let usb = desk()[1].clone();
+        let mut shows = |event, text: &str| {
+            app.on_event(event);
+            assert_eq!(app.message.as_deref(), Some(text));
+        };
+        let gone = EngineEvent::MicChanged(MicEvent::Vanished(usb.clone()));
+        shows(gone, "USB2.0 Device was disconnected");
+        let back = EngineEvent::MicChanged(MicEvent::Appeared(usb.clone()));
+        shows(back, "USB2.0 Device is connected");
+        shows(
+            EngineEvent::Reopened(usb),
+            "USB2.0 Device runs again at 48000 Hz",
+        );
     }
 
     #[test]
@@ -871,6 +923,7 @@ pub(crate) mod tests {
             remaining_secs: 1.0,
             step_secs: 3.0,
             live: vec![],
+            waiting_for: vec![],
         }
     }
 

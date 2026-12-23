@@ -30,6 +30,8 @@ struct FakeMic {
     offset_ns: u64,
     open_error: Option<cpal::ErrorKind>,
     drop_next: u64,
+    is_plugged_in: bool,
+    is_stalled: bool,
     stream: Option<FakeStream>,
 }
 
@@ -54,6 +56,8 @@ impl FakeBackend {
                 offset_ns: 0,
                 open_error: None,
                 drop_next: 0,
+                is_plugged_in: true,
+                is_stalled: false,
                 stream: None,
             })
             .collect();
@@ -103,6 +107,29 @@ impl FakeBackend {
         }
     }
 
+    /// Unplugs a mic, which also ends its stream, or plugs it in again.
+    pub fn plug(&self, mic: usize, is_plugged_in: bool) {
+        self.lock().mics[mic].is_plugged_in = is_plugged_in;
+        if !is_plugged_in {
+            self.set_state(mic, StreamState::Lost);
+        }
+    }
+
+    /// Changes the rate as another app or a headset would: an open stream ends. `audio` is what
+    /// the mic plays from then on, at the new rate. Not for the first mic, which sets the pace.
+    pub fn change_rate(&self, mic: usize, rate: u32, audio: Vec<f32>) {
+        assert!(mic > 0);
+        self.set_state(mic, StreamState::Invalidated);
+        let fake = &mut self.lock().mics[mic];
+        fake.info.sample_rate = rate;
+        fake.audio = audio;
+    }
+
+    /// Stops the audio of a mic without any report, as some drivers do, or lets it go on.
+    pub fn stall(&self, mic: usize, is_stalled: bool) {
+        self.lock().mics[mic].is_stalled = is_stalled;
+    }
+
     pub fn is_open(&self, mic: usize) -> bool {
         let world = self.lock();
         let stream = world.mics[mic].stream.as_ref();
@@ -123,7 +150,7 @@ impl FakeMic {
             self.stream = None;
             return;
         }
-        if stream.sink.status().state() != StreamState::Running {
+        if stream.sink.status().state() != StreamState::Running || self.is_stalled {
             return;
         }
         let rate = f64::from(self.info.sample_rate) * (1.0 + self.ppm * 1e-6);
@@ -156,7 +183,11 @@ impl FakeMic {
 impl AudioBackend for FakeBackend {
     fn list(&self) -> Result<DeviceList> {
         Ok(DeviceList {
-            mics: self.lock().mics.iter().map(|m| m.info.clone()).collect(),
+            mics: {
+                let world = self.lock();
+                let mics = world.mics.iter().filter(|m| m.is_plugged_in);
+                mics.map(|m| m.info.clone()).collect()
+            },
             skipped: vec![],
         })
     }
@@ -169,7 +200,8 @@ impl AudioBackend for FakeBackend {
             .iter_mut()
             .find(|m| m.info.id == mic.id)
             .ok_or_else(|| MickyError::MicNotFound(mic.id.0.clone()))?;
-        if let Some(kind) = fake.open_error {
+        let gone = (!fake.is_plugged_in).then_some(cpal::ErrorKind::DeviceNotAvailable);
+        if let Some(kind) = fake.open_error.or(gone) {
             return Err(MickyError::audio(Some(mic.name.clone()), kind.into()));
         }
         let (sink, source) = capture_ring(fake.info.channels, fake.info.sample_rate);

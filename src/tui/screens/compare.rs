@@ -8,6 +8,7 @@ use ratatui::widgets::{Axis, Block, Chart, Dataset, GraphType, Paragraph, Row, T
 
 use crate::permission;
 use crate::tui::app::App;
+use crate::tui::screens::devices::BLUETOOTH_NOTE;
 use crate::tui::{clip, theme, wrap};
 use crate::types::{MicMetrics, MicResult, SessionRecord, StreamState};
 
@@ -273,6 +274,9 @@ fn notes(mic: &MicResult) -> Vec<&'static str> {
         notes.push(permission::zero_message(cause));
     } else if mic.metrics.speech_db.is_none() {
         notes.push("no speech heard");
+    }
+    if mic.mic.is_bluetooth() {
+        notes.push(BLUETOOTH_NOTE);
     }
     if mic.metrics.has_noise_gate() {
         notes.push("noise gate: background noise may read too low");
@@ -710,6 +714,14 @@ pub(crate) mod tests {
             let note = "noise gate: background noise may read too low";
             assert_eq!(text.matches(note).count(), 1, "{text}");
         }
+    }
+
+    #[test]
+    fn a_bluetooth_mic_is_explained() {
+        let mut mics = two();
+        mics[0].mic.transport = Transport::Bluetooth;
+        let text = words(&comparing(mics), 80, 24);
+        assert!(text.contains(&format!("▲ {BLUETOOTH_NOTE}")), "{text}");
     }
 
     #[test]

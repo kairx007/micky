@@ -17,6 +17,7 @@ pub enum MicEvent { Appeared(MicInfo), Vanished(MicInfo) }
 pub fn diff_devices(old: &[MicInfo], new: &[MicInfo]) -> Vec<MicEvent>;  // by MicId
 // MultiRecorder: + reopen(&mut self, track: usize, backend: &dyn AudioBackend) -> Result<()>
 // EngineEvent: + MicChanged(MicEvent), Reopened(MicInfo)
+// EngineCmd:   + Watch(bool)      the app turns it on for Devices and Live only
 ```
 What happens depends on what the engine is doing:
 
@@ -26,7 +27,7 @@ What happens depends on what the engine is doing:
 | Guided test | Mic marked lost, no score, others go on | Same: one recording cannot change rate midway |
 | Take | Its files are closed and kept, others go on | Same, and the message gives the reason |
 
-Reopening tries at most 3 times, 500 ms apart, counted in engine steps so tests need no sleeping.
+Reopening tries at most 3 times, 500 ms apart, counted in engine steps so tests need no sleeping. A lost mic is reopened only after a new list shows it, so waiting for it costs no tries. The tries come back after 1 s of running, or when the mic appears again.
 
 ### Command line
 ```
@@ -50,10 +51,10 @@ Files: `src/analysis/score.rs`
 - [ ] The score of a mic is the same with and without a gate
 
 ## Issue: Unplugged-mic and Bluetooth handling
-**Noticing changes.** While Devices or Live is open, the engine lists devices every 2 s and sends `MicChanged` for differences. Do not list during a test or take: querying some Bluetooth devices can disturb audio. The error callback already sets `Lost` or `Invalidated` for open mics. Also treat a mic that delivers no frames for 2 s while others do as `Lost`, because some drivers stop without an error.
+**Noticing changes.** While Devices or Live is open, the engine lists devices every 2 s and sends `MicChanged` for differences, after a new `Devices`. A new rate or default changes only the list. It looks at once when an open mic is lost. One look takes about 5 ms. Do not list during a test or take: querying some Bluetooth devices can disturb audio. The error callback already sets `Lost` or `Invalidated` for open mics. Also treat a mic that delivers no frames for 2 s while others do as `Lost`, because some drivers stop without an error. A Bluetooth mic gets 4 s for its first audio. The texts say "unplugged or stopped sending sound", since both look the same.
 
 **Bluetooth.** Opening a Bluetooth mic switches the headset to call mode: the rate can drop to 8, 16 or 24 kHz, playback quality drops too, and the first second or so may be silence or arrive after a rate change. So:
-- After opening a Bluetooth mic, wait up to 3 s for non-zero audio at a steady rate before Countdown starts. The Test screen says "Waiting for <name>".
+- After opening a Bluetooth mic, wait up to 3 s for non-zero audio at a steady rate (half a second without a change) before Countdown starts. The Test screen says "Waiting for <name>", from `TestStep::Waiting` and `TestProgress::waiting_for`.
 - If it reports `Invalidated` while settling, reopen it. This does not count as a failure.
 - Always use the rate from the opened stream, not the one from the earlier list, and update `MicInfo.sample_rate`.
 - On Devices and Compare, note "Bluetooth: call quality while the mic is on". A narrow voice range is then explained rather than looking like a fault.

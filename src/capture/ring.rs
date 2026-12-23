@@ -174,6 +174,11 @@ impl CaptureSource {
         self.status.state()
     }
 
+    /// For what the audio system does not report itself.
+    pub fn set_state(&self, state: StreamState) {
+        self.status.set_state(state);
+    }
+
     pub fn dropped_frames(&self) -> u64 {
         self.status.0.dropped.load(Relaxed)
     }

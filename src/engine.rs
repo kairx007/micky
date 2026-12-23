@@ -10,10 +10,10 @@ use crate::capture::multi::MultiRecorder;
 use crate::devices::AudioBackend;
 use crate::dsp::spectrum::LiveSpectrum;
 use crate::error::{MickyError, Result};
-use crate::guided::{Advance, GuidedTest, TestPlan, TestProgress, build_session};
+use crate::guided::{Advance, GuidedTest, TestPlan, TestProgress, TestStep, build_session};
 use crate::take::{TakeFile, TakeRequest, TakeTrack};
 use crate::types::{
-    LevelReading, MicInfo, PermissionStatus, Preset, SessionRecord, Spectrum, StreamState,
+    LevelReading, MicId, MicInfo, PermissionStatus, Preset, SessionRecord, Spectrum, StreamState,
     ZeroCause,
 };
 use crate::{history, paths, permission};
@@ -26,8 +26,40 @@ const POLL: Duration = Duration::from_millis(20);
 const LIVE_EVERY: u32 = 2;
 pub const LIVE_PER_SEC: u32 = 1000 / (POLL.as_millis() as u32 * LIVE_EVERY);
 
+/// Steps between two looks at the connected mics: 2 s.
+const WATCH_EVERY: u32 = 100;
+const MAX_TRIES: u32 = 3;
+/// Steps between two tries to reopen a mic: 500 ms.
+const RETRY_AFTER: u32 = 25;
+/// A reopened mic that runs for 1 s is fine again, and has all its tries back.
+const STABLE_AFTER: u32 = 50;
+/// How long a test waits for Bluetooth mics: 3 s after opening or reopening one.
+const SETTLE_MAX: u32 = 150;
+/// Blocks of audio, about 20 ms each, that show a rate to be steady.
+const STEADY_BLOCKS: u32 = 25;
+
+/// Only whether a mic is there. A mic with a new rate is still the same mic.
+#[derive(Clone, Debug, PartialEq)]
+pub enum MicEvent {
+    Appeared(MicInfo),
+    Vanished(MicInfo),
+}
+
+pub fn diff_devices(old: &[MicInfo], new: &[MicInfo]) -> Vec<MicEvent> {
+    let only_in = |a: &[MicInfo], b: &[MicInfo]| -> Vec<MicInfo> {
+        let is_missing = |m: &&MicInfo| b.iter().all(|other| other.id != m.id);
+        a.iter().filter(is_missing).cloned().collect()
+    };
+    let vanished = only_in(old, new).into_iter().map(MicEvent::Vanished);
+    let appeared = only_in(new, old).into_iter().map(MicEvent::Appeared);
+    vanished.chain(appeared).collect()
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum EngineCmd {
+    /// Whether to notice mics that come and go. It pauses during tests and takes, because asking
+    /// some Bluetooth devices disturbs their audio, and should be off during playback.
+    Watch(bool),
     /// Look for mics. Does not disturb monitoring.
     Refresh,
     /// Open these mics and report their levels, instead of any that are open.
@@ -53,6 +85,11 @@ pub enum EngineEvent {
     Permission(PermissionStatus),
     Devices(Vec<MicInfo>),
     Live(Vec<LiveReading>),
+    /// Comes with a new `Devices`.
+    MicChanged(MicEvent),
+    /// An open mic was lost or changed its rate and runs again.
+    Reopened(MicInfo),
+    /// It could not be opened, or not again.
     MicFailed {
         mic: MicInfo,
         message: String,
@@ -88,6 +125,11 @@ pub struct EngineCore {
     data_dir: Option<PathBuf>,
     plan: TestPlan,
     analysis: Option<Analysis>,
+    /// The connected mics as last seen.
+    known: Vec<MicInfo>,
+    watches: bool,
+    /// Steps until the next look.
+    watch_in: u32,
 }
 
 /// A finished test being measured on a thread of its own.
@@ -103,6 +145,8 @@ struct Monitor {
     /// The files of each mic while recording, otherwise empty.
     take: Vec<TakeTrack>,
     test: Option<GuidedTest>,
+    /// While a test waits for Bluetooth mics, the steps it has waited.
+    settling: Option<u32>,
     steps: u32,
 }
 
@@ -114,6 +158,22 @@ struct Track {
     /// That many zeros make a second.
     second: u64,
     heard_signal: bool,
+    /// How often audio arrived.
+    blocks: u32,
+    recovery: Recovery,
+}
+
+/// How far opening a mic again has come.
+#[derive(Clone, Debug, Default)]
+struct Recovery {
+    is_down: bool,
+    tries: u32,
+    /// Steps until the next try.
+    wait: u32,
+    /// Steps it has been running.
+    running: u32,
+    /// Seen among the connected mics since it was lost.
+    is_back: bool,
 }
 
 impl EngineCore {
@@ -125,6 +185,9 @@ impl EngineCore {
             data_dir: None,
             plan: TestPlan::default(),
             analysis: None,
+            known: vec![],
+            watches: false,
+            watch_in: WATCH_EVERY,
         }
     }
 
@@ -140,6 +203,11 @@ impl EngineCore {
     pub fn handle(&mut self, cmd: EngineCmd) -> Vec<EngineEvent> {
         match cmd {
             EngineCmd::Refresh => self.refresh(),
+            EngineCmd::Watch(on) => {
+                self.watches = on;
+                self.watch_in = 0;
+                vec![]
+            }
             EngineCmd::Monitor(mics) => {
                 let mut events = self.close();
                 events.extend(self.open(&mics));
@@ -156,14 +224,117 @@ impl EngineCore {
         }
     }
 
-    fn refresh(&self) -> Vec<EngineEvent> {
+    fn refresh(&mut self) -> Vec<EngineEvent> {
         let mut events = vec![EngineEvent::Permission((self.permission)())];
         match self.backend.list() {
             Ok(found) => {
+                self.see(&found.mics);
                 events.push(EngineEvent::Devices(found.mics));
                 events.extend(found.skipped.into_iter().map(EngineEvent::Error));
             }
             Err(e) => events.push(EngineEvent::Error(e.to_string())),
+        }
+        events
+    }
+
+    /// Looks for mics that came or went, every 2 s and as soon as an open one is lost.
+    fn watch(&mut self) -> Vec<EngineEvent> {
+        let is_recording = |m: &Monitor| m.test.is_some() || !m.take.is_empty();
+        if !self.watches
+            || self.analysis.is_some()
+            || self.monitor.as_ref().is_some_and(is_recording)
+        {
+            return vec![];
+        }
+        if self.watch_in > 0 {
+            self.watch_in -= 1;
+            return vec![];
+        }
+        // An error may be over in 2 s, and `Refresh` reports it.
+        let Ok(found) = self.backend.list() else {
+            self.watch_in = WATCH_EVERY;
+            return vec![];
+        };
+        let changes = diff_devices(&self.known, &found.mics);
+        let mut events = Vec::new();
+        if self.known != found.mics {
+            events.push(EngineEvent::Devices(found.mics.clone()));
+        }
+        events.extend(changes.into_iter().map(EngineEvent::MicChanged));
+        self.see(&found.mics);
+        events
+    }
+
+    fn see(&mut self, mics: &[MicInfo]) {
+        self.watch_in = WATCH_EVERY;
+        if let Some(monitor) = &mut self.monitor {
+            for (mic, track) in monitor.mics.iter().zip(&mut monitor.tracks) {
+                let is_in = |mics: &[MicInfo], id: &MicId| mics.iter().any(|m| m.id == *id);
+                let is_here = is_in(mics, &mic.id);
+                if is_here && !is_in(&self.known, &mic.id) {
+                    track.recovery.tries = 0;
+                }
+                track.recovery.is_back = is_here;
+            }
+        }
+        self.known = mics.to_vec();
+    }
+
+    /// Opens lost mics again once they are connected, and mics with a new rate at once. Not while
+    /// recording: one recording cannot change its rate, nor have a hole.
+    fn recover(&mut self) -> Vec<EngineEvent> {
+        let Some(monitor) = &mut self.monitor else {
+            return vec![];
+        };
+        let is_settling = monitor.settling.is_some();
+        if !monitor.take.is_empty() || (monitor.test.is_some() && !is_settling) {
+            return vec![];
+        }
+        let mut events = Vec::new();
+        for (i, state) in monitor.recorder.states().into_iter().enumerate() {
+            let recovery = &mut monitor.tracks[i].recovery;
+            recovery.wait = recovery.wait.saturating_sub(1);
+            if state == StreamState::Running {
+                recovery.is_down = false;
+                recovery.running += 1;
+                if recovery.running >= STABLE_AFTER {
+                    recovery.tries = 0;
+                }
+                continue;
+            }
+            if !recovery.is_down {
+                recovery.is_down = true;
+                recovery.running = 0;
+                recovery.is_back = false;
+                // The list may still show it, so look again first.
+                self.watch_in = 0;
+            }
+            let is_there = state == StreamState::Invalidated || recovery.is_back;
+            if !is_there || recovery.wait > 0 || recovery.tries >= MAX_TRIES {
+                continue;
+            }
+            recovery.tries += 1;
+            recovery.wait = RETRY_AFTER;
+            let recovery = recovery.clone();
+            match monitor.recorder.reopen(i, self.backend.as_ref()) {
+                Ok(()) => {
+                    let mic = monitor.recorder.mics().swap_remove(i);
+                    monitor.tracks[i] = Track {
+                        recovery,
+                        ..Track::new(mic.sample_rate)
+                    };
+                    monitor.mics[i] = mic.clone();
+                    if is_settling {
+                        monitor.settling = Some(0);
+                    }
+                    events.push(EngineEvent::Reopened(mic));
+                }
+                Err(e) if recovery.tries == MAX_TRIES => events.push(EngineEvent::MicFailed {
+                    mic: monitor.mics[i].clone(),
+                    message: format!("gave up opening it again: {e}"),
+                }),
+                Err(_) => {}
+            }
         }
         events
     }
@@ -225,8 +396,12 @@ impl EngineCore {
             }
         }
         if let Some(monitor) = &mut self.monitor {
-            monitor.recorder.keep_audio(true);
             monitor.test = Some(GuidedTest::new(self.plan.clone(), preset));
+            let must_wait = monitor.unsettled().next().is_some();
+            match must_wait {
+                true => monitor.settling = Some(0),
+                false => monitor.recorder.keep_audio(true),
+            }
         }
         events
     }
@@ -287,6 +462,7 @@ impl EngineCore {
                     recorder,
                     take: vec![],
                     test: None,
+                    settling: None,
                     steps: 0,
                 });
                 failed
@@ -303,10 +479,20 @@ impl EngineCore {
 
     /// Reads all open mics once. Call it about every 20 ms.
     pub fn step(&mut self) -> Vec<EngineEvent> {
+        let mut events = self.watch();
         let Some(monitor) = &mut self.monitor else {
-            return self.poll_analysis();
+            events.extend(self.poll_analysis());
+            return events;
         };
-        let mut events = monitor.poll();
+        events.extend(monitor.poll());
+        if monitor.settling.is_some() {
+            events.extend(self.settle());
+            return events;
+        }
+        events.extend(self.recover());
+        let Some(monitor) = &mut self.monitor else {
+            return events;
+        };
         let test = monitor.test.as_mut();
         match test.map(|test| test.advance(&monitor.recorder)) {
             None | Some(Advance::Running) => {}
@@ -324,14 +510,43 @@ impl EngineCore {
                 return events;
             }
         }
-        monitor.steps += 1;
-        if monitor.steps == LIVE_EVERY {
-            monitor.steps = 0;
+        if monitor.is_time_to_report() {
             let live = monitor.readings(self.permission);
             events.push(match &monitor.test {
                 Some(test) => EngineEvent::Test(test.progress(live)),
                 None => EngineEvent::Live(live),
             });
+        }
+        events
+    }
+
+    /// Waits until every Bluetooth mic has sound at a steady rate, but not for ever, and then
+    /// starts the recording.
+    fn settle(&mut self) -> Vec<EngineEvent> {
+        let mut events = self.recover();
+        let Some(monitor) = &mut self.monitor else {
+            return events;
+        };
+        let waited = monitor.settling.unwrap_or(0);
+        let waiting_for: Vec<String> = match waited {
+            SETTLE_MAX.. => vec![],
+            _ => monitor.unsettled().map(|m| m.name.clone()).collect(),
+        };
+        if waiting_for.is_empty() {
+            monitor.settling = None;
+            monitor.recorder.keep_audio(true);
+            return events;
+        }
+        monitor.settling = Some(waited + 1);
+        if monitor.is_time_to_report() {
+            let live = monitor.readings(self.permission);
+            events.push(EngineEvent::Test(TestProgress {
+                step: TestStep::Waiting,
+                remaining_secs: 0.0,
+                step_secs: 0.0,
+                live,
+                waiting_for,
+            }));
         }
         events
     }
@@ -350,12 +565,40 @@ impl Monitor {
                 problems.extend(files.push(new));
             }
         });
-        for (files, state) in take.iter_mut().zip(states) {
-            if state != StreamState::Running && files.is_open() {
+        for ((files, state), mic) in take.iter_mut().zip(states).zip(&self.mics) {
+            let why = match state {
+                StreamState::Running => continue,
+                StreamState::Lost => "was unplugged or stopped sending sound",
+                StreamState::Invalidated => "changed its sample rate",
+            };
+            if files.is_open() {
                 problems.extend(files.close());
+                let name = &mic.name;
+                problems.push(format!("{name} {why}. Its recording up to then is saved."));
             }
         }
         problems.into_iter().map(EngineEvent::Error).collect()
+    }
+
+    fn is_time_to_report(&mut self) -> bool {
+        self.steps = (self.steps + 1) % LIVE_EVERY;
+        self.steps == 0
+    }
+
+    /// Bluetooth mics that may still be silent or change their rate.
+    fn unsettled(&self) -> impl Iterator<Item = &MicInfo> {
+        let states = self.recorder.states();
+        let all = self.mics.iter().zip(&self.tracks).zip(states);
+        all.filter(|((mic, track), state)| {
+            let is_steady = track.heard_signal && track.blocks >= STEADY_BLOCKS;
+            let can_run = match state {
+                StreamState::Running => !is_steady,
+                StreamState::Invalidated => track.recovery.tries < MAX_TRIES,
+                StreamState::Lost => false,
+            };
+            mic.is_bluetooth() && can_run
+        })
+        .map(|((mic, _), _)| mic)
     }
 
     fn readings(&self, permission: fn() -> PermissionStatus) -> Vec<LiveReading> {
@@ -390,10 +633,13 @@ impl Track {
             zeros: 0,
             second: u64::from(rate),
             heard_signal: false,
+            blocks: 0,
+            recovery: Recovery::default(),
         }
     }
 
     fn push(&mut self, x: &[f32]) {
+        self.blocks += 1;
         self.level.push(x);
         self.spectrum.push(x);
         match x.iter().rposition(|s| *s != 0.0) {
@@ -770,7 +1016,10 @@ mod tests {
         live(&fake, &mut core, 1.0);
         fake.pump(500);
         fake.set_state(0, StreamState::Lost);
-        live(&fake, &mut core, 0.04);
+        let (events, _) = watch(&fake, &mut core, 0.04);
+        let message = "Mic A was unplugged or stopped sending sound. Its recording up to then is \
+                       saved.";
+        assert_eq!(events, [EngineEvent::Error(message.into())]);
         // Its files are complete already, while the other mic goes on.
         let early = read_wav(&request.dir.join("mic-a.optimised.wav"))
             .unwrap()
@@ -952,7 +1201,6 @@ mod tests {
     }
 
     use crate::analysis::analyse_mic;
-    use crate::guided::TestStep;
     use crate::guided::tests::{heard, short_plan};
     use crate::synth::mix;
     use crate::types::MicId;
@@ -1150,6 +1398,336 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn differences_between_two_lists() {
+        use MicEvent::*;
+        let list = |ids: &[&str]| -> Vec<MicInfo> {
+            ids.iter().map(|id| mic(id, id, Transport::Usb)).collect()
+        };
+        let [a, b, c] = ["a", "b", "c"].map(|id| mic(id, id, Transport::Usb));
+        assert_eq!(
+            diff_devices(&list(&["a"]), &list(&["b", "a"])),
+            [Appeared(b.clone())]
+        );
+        assert_eq!(
+            diff_devices(&list(&["a", "b"]), &list(&["b"])),
+            [Vanished(a.clone())]
+        );
+        assert_eq!(
+            diff_devices(&list(&["a", "b"]), &list(&["b", "c"])),
+            [Vanished(a.clone()), Appeared(c)]
+        );
+        let faster = MicInfo {
+            sample_rate: 96_000,
+            ..a.clone()
+        };
+        assert_eq!(diff_devices(&[a], &[faster]), []);
+        assert_eq!(diff_devices(&[], &[]), []);
+    }
+
+    /// Runs for some seconds. Returns everything except `Live`, and the last `Live`.
+    fn watch(
+        fake: &FakeBackend,
+        core: &mut EngineCore,
+        secs: f64,
+    ) -> (Vec<EngineEvent>, Vec<LiveReading>) {
+        let (mut events, mut last) = (Vec::new(), Vec::new());
+        for _ in 0..(secs * 50.0).round() as u32 {
+            fake.pump(960);
+            for event in core.step() {
+                match event {
+                    EngineEvent::Live(readings) => last = readings,
+                    other => events.push(other),
+                }
+            }
+        }
+        (events, last)
+    }
+
+    /// Two mics that never run out of sound, already listed.
+    fn watching() -> (FakeBackend, Vec<MicInfo>, EngineCore) {
+        let sound = |seed| white_noise(-30.0, 48_000, 30.0, seed);
+        let (fake, mics, mut core) = core(
+            FakeBackend::new(vec![
+                (mic("a", "Mic A", Transport::BuiltIn), sound(1)),
+                (mic("b", "Mic B", Transport::Usb), sound(2)),
+            ]),
+            authorized,
+        );
+        core.handle(EngineCmd::Watch(true));
+        core.handle(EngineCmd::Refresh);
+        (fake, mics, core)
+    }
+
+    #[test]
+    fn mics_that_come_and_go_are_noticed_within_2_seconds() {
+        let (fake, mics, mut core) = watching();
+        let one = vec![mics[0].clone()];
+        assert_eq!(watch(&fake, &mut core, 4.0).0, []);
+        fake.plug(1, false);
+        let gone = MicEvent::Vanished(mics[1].clone());
+        let events = watch(&fake, &mut core, 2.02).0;
+        assert_eq!(
+            events,
+            [EngineEvent::Devices(one), EngineEvent::MicChanged(gone)]
+        );
+        fake.plug(1, true);
+        let back = MicEvent::Appeared(mics[1].clone());
+        let events = watch(&fake, &mut core, 2.02).0;
+        assert_eq!(
+            events,
+            [EngineEvent::Devices(mics), EngineEvent::MicChanged(back)]
+        );
+        // A new rate is news for the list only.
+        fake.change_rate(1, 44_100, vec![]);
+        let events = watch(&fake, &mut core, 2.02).0;
+        assert!(matches!(&events[..], [EngineEvent::Devices(m)] if m[1].sample_rate == 44_100));
+
+        core.handle(EngineCmd::Watch(false));
+        fake.plug(1, false);
+        assert_eq!(watch(&fake, &mut core, 5.0).0, []);
+    }
+
+    #[test]
+    fn tests_and_takes_are_not_disturbed_by_looking_for_mics() {
+        let (fake, mics, core) = watching();
+        let dir = TempDir::new();
+        let mut core = core.with(dir.path().into(), TestPlan::default());
+        let start = EngineCmd::StartTest {
+            mics: mics[..1].to_vec(),
+            preset: Preset::Natural,
+        };
+        let take = EngineCmd::StartTake(TakeRequest {
+            mics: vec![(mics[0].clone(), MicTuning::default())],
+            preset: None,
+            dir: dir.path().join("take"),
+        });
+        for cmd in [start, take] {
+            core.handle(cmd);
+            fake.plug(1, false);
+            let (events, _) = watch(&fake, &mut core, 5.0);
+            let is_news =
+                |e: &EngineEvent| matches!(e, EngineEvent::Devices(_) | EngineEvent::MicChanged(_));
+            assert!(!events.iter().any(is_news), "{events:?}");
+            core.handle(EngineCmd::Stop);
+            // Afterwards it is seen.
+            assert!(watch(&fake, &mut core, 2.1).0.iter().any(is_news));
+            fake.plug(1, true);
+            watch(&fake, &mut core, 2.1);
+        }
+    }
+
+    #[test]
+    fn an_unplugged_mic_goes_on_when_it_is_back() {
+        let (fake, mics, mut core) = watching();
+        core.handle(EngineCmd::Monitor(mics.clone()));
+        watch(&fake, &mut core, 1.0);
+        fake.plug(1, false);
+        // Looked for at once, not after 2 s.
+        let (events, live) = watch(&fake, &mut core, 0.1);
+        assert_eq!(live[1].state, StreamState::Lost);
+        assert!(events.contains(&EngineEvent::MicChanged(MicEvent::Vanished(
+            mics[1].clone()
+        ))));
+        // However long it takes, it does not run out of tries.
+        assert_eq!(watch(&fake, &mut core, 10.0).0, []);
+        fake.plug(1, true);
+        let (events, live) = watch(&fake, &mut core, 2.5);
+        assert!(
+            events.contains(&EngineEvent::Reopened(mics[1].clone())),
+            "{events:?}"
+        );
+        assert_eq!(live[1].state, StreamState::Running);
+        assert!((live[1].level.rms_db + 30.0).abs() < 1.0);
+        assert_eq!(live[0].state, StreamState::Running);
+    }
+
+    #[test]
+    fn a_mic_with_a_new_rate_is_reopened_at_once() {
+        let (fake, mics, mut core) = watching();
+        core.handle(EngineCmd::Monitor(mics.clone()));
+        watch(&fake, &mut core, 1.0);
+        fake.change_rate(1, 16_000, white_noise(-20.0, 16_000, 5.0, 3));
+        let (events, live) = watch(&fake, &mut core, 0.5);
+        assert!(matches!(&events[0], EngineEvent::Reopened(m) if m.sample_rate == 16_000));
+        assert_eq!(
+            (live[1].mic.sample_rate, live[1].state),
+            (16_000, StreamState::Running)
+        );
+        assert_eq!(live[1].spectrum.centers_hz.last(), Some(&6300.0));
+        assert!((live[1].level.rms_db + 20.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn it_gives_up_after_3_tries_until_the_mic_is_plugged_in_again() {
+        let (fake, mics, mut core) = watching();
+        core.handle(EngineCmd::Monitor(mics.clone()));
+        watch(&fake, &mut core, 1.0);
+        fake.fail_open(1, Some(cpal::ErrorKind::DeviceBusy));
+        fake.set_state(1, StreamState::Invalidated);
+        // Tries at 0, 0.5 and 1 s.
+        assert_eq!(watch(&fake, &mut core, 0.9).0, []);
+        let (events, live) = watch(&fake, &mut core, 0.3);
+        assert!(
+            matches!(&events[..], [EngineEvent::MicFailed { mic, .. }] if *mic == mics[1]),
+            "{events:?}"
+        );
+        assert_eq!(live[1].state, StreamState::Invalidated);
+        fake.fail_open(1, None);
+        assert_eq!(watch(&fake, &mut core, 5.0).0, []);
+        fake.plug(1, false);
+        watch(&fake, &mut core, 2.1);
+        fake.plug(1, true);
+        let (events, _) = watch(&fake, &mut core, 2.5);
+        assert!(
+            events.contains(&EngineEvent::Reopened(mics[1].clone())),
+            "{events:?}"
+        );
+    }
+
+    #[test]
+    fn a_mic_that_keeps_changing_is_not_reopened_for_ever() {
+        let (fake, mics, mut core) = watching();
+        core.handle(EngineCmd::Monitor(mics));
+        let mut reopened = 0;
+        for _ in 0..200 {
+            fake.set_state(1, StreamState::Invalidated);
+            let (events, _) = watch(&fake, &mut core, 0.1);
+            reopened += events.len();
+        }
+        assert_eq!(reopened, 3);
+    }
+
+    #[test]
+    fn a_new_rate_ends_a_mic_in_a_test_or_take_and_the_others_go_on() {
+        let audio = || {
+            vec![
+                ("Kept", heard(-25.0, -50.0, 48_000, 1)),
+                ("Other", heard(-25.0, -70.0, 48_000, 2)),
+            ]
+        };
+        let (fake, mut core, dir) = test(audio(), authorized);
+        run_test(&fake, &mut core, Some(TestStep::Speech));
+        fake.change_rate(1, 16_000, vec![]);
+        let session = finished(run_test(&fake, &mut core, None));
+        let other = &session.mics[1];
+        assert_eq!(
+            (other.state, &other.score),
+            (StreamState::Invalidated, &None)
+        );
+        assert_eq!(
+            session.suggestion.pick,
+            Some(session.mics[0].mic.id.clone())
+        );
+
+        let mics = fake.list().unwrap().mics;
+        let place = dir.path().join("take");
+        core.handle(EngineCmd::StartTake(TakeRequest {
+            mics: mics
+                .into_iter()
+                .map(|m| (m, MicTuning::default()))
+                .collect(),
+            preset: None,
+            dir: place.clone(),
+        }));
+        watch(&fake, &mut core, 1.0);
+        fake.change_rate(1, 48_000, vec![]);
+        let (events, _) = watch(&fake, &mut core, 1.0);
+        let message = "Other changed its sample rate. Its recording up to then is saved.";
+        assert_eq!(events, [EngineEvent::Error(message.into())]);
+        assert_eq!(read_wav(&place.join("other.wav")).unwrap().0.len(), 16_000);
+        core.handle(EngineCmd::StopTake);
+        assert_eq!(read_wav(&place.join("kept.wav")).unwrap().0.len(), 96_000);
+    }
+
+    /// A test with a USB mic and a headset that plays `audio` at first.
+    fn headset_test(audio: Vec<f32>) -> (FakeBackend, EngineCore, TempDir) {
+        let headset = mic("h", "Headset", Transport::Bluetooth);
+        let usb = (
+            mic("a", "A", Transport::Usb),
+            heard(-25.0, -50.0, 48_000, 1),
+        );
+        let (fake, mics, engine) = core(FakeBackend::new(vec![usb, (headset, audio)]), authorized);
+        let dir = TempDir::new();
+        let mut engine = engine.with(dir.path().into(), short_plan());
+        let preset = Preset::Natural;
+        assert_eq!(engine.handle(EngineCmd::StartTest { mics, preset }), []);
+        (fake, engine, dir)
+    }
+
+    #[test]
+    fn a_headset_that_switches_to_call_mode_completes_a_test() {
+        // Silent for 1 s at 48 kHz, then 16 kHz.
+        let (fake, mut core, dir) = headset_test(vec![]);
+        for _ in 0..50 {
+            fake.pump(960);
+            for event in core.step() {
+                match event {
+                    EngineEvent::Test(p) => {
+                        assert_eq!(p.step, TestStep::Waiting);
+                        assert_eq!(p.waiting_for, ["Headset"]);
+                    }
+                    other => panic!("{other:?}"),
+                }
+            }
+        }
+        // Still 0.5 s to wait, so the test begins half a second into this.
+        let voice = [silence(16_000, 0.5), heard(-25.0, -65.0, 16_000, 2)].concat();
+        fake.change_rate(1, 16_000, voice);
+        fake.pump(960);
+        let events = core.step();
+        assert!(matches!(&events[0], EngineEvent::Reopened(m) if m.sample_rate == 16_000));
+        let session = finished(run_test(&fake, &mut core, None));
+        let headset = &session.mics[1];
+        assert_eq!(
+            (headset.mic.sample_rate, headset.state),
+            (16_000, StreamState::Running)
+        );
+        assert!(
+            (headset.metrics.noise_db + 65.0).abs() < 1.0,
+            "{}",
+            headset.metrics.noise_db
+        );
+        assert!(headset.score.is_some());
+        let file = dir
+            .path()
+            .join("sessions")
+            .join(&session.id)
+            .join("headset.wav");
+        assert_eq!(read_wav(&file).unwrap().1, 16_000);
+    }
+
+    #[test]
+    fn a_silent_headset_holds_a_test_up_for_3_seconds_only() {
+        let (fake, mut core, _dir) = headset_test(vec![]);
+        let mut waited = 0;
+        loop {
+            fake.pump(960);
+            let events = core.step();
+            if events
+                .iter()
+                .any(|e| matches!(e, EngineEvent::Test(p) if p.step == TestStep::Countdown))
+            {
+                break;
+            }
+            waited += 1;
+        }
+        assert!((150..155).contains(&waited), "{waited}");
+        assert!(
+            finished(run_test(&fake, &mut core, None)).mics[1]
+                .metrics
+                .all_zero
+        );
+    }
+
+    #[test]
+    fn waiting_for_a_headset_can_be_cancelled() {
+        let (fake, mut core, dir) = headset_test(vec![]);
+        assert_eq!(run_test(&fake, &mut core, Some(TestStep::Waiting)), None);
+        assert_eq!(core.handle(EngineCmd::CancelTest), [EngineEvent::Stopped]);
+        assert_eq!((fake.is_open(1), sessions(&dir)), (false, 0));
     }
 
     #[test]

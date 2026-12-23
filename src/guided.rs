@@ -38,6 +38,8 @@ pub fn aligned_file(original_file: &str) -> String {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TestStep {
+    /// For Bluetooth mics to deliver sound at a steady rate.
+    Waiting,
     Countdown,
     Silence,
     GetReady,
@@ -52,6 +54,8 @@ pub struct TestProgress {
     /// How long the whole step takes.
     pub step_secs: f32,
     pub live: Vec<LiveReading>,
+    /// Names of the mics that `Waiting` is for.
+    pub waiting_for: Vec<String>,
 }
 
 /// Seconds per step.
@@ -176,6 +180,7 @@ impl GuidedTest {
                 remaining_secs: 0.0,
                 step_secs: 0.0,
                 live,
+                waiting_for: vec![],
             };
         };
         TestProgress {
@@ -183,6 +188,7 @@ impl GuidedTest {
             remaining_secs: (self.end_of(at) - self.elapsed) as f32,
             step_secs,
             live,
+            waiting_for: vec![],
         }
     }
 
