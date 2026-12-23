@@ -69,17 +69,17 @@ Files: `src/engine.rs`, `src/capture/multi.rs`, `src/devices/mod.rs`, `src/guide
 - [ ] Real Bluetooth headset, if one is available; if not, the PR and README say this is untested
 
 ## Issue: `--json` output and `micky record`
-**`micky list --json`** prints `{"schema":1,"mics":[MicInfo...]}`. **`micky test --json`** prints the `SessionRecord` as saved, plus `"dir"`; with `--no-save` nothing is kept and `dir` is null. With no `MIC`, `test` uses all real mics and `record` uses the default one. A failure under `--json` prints `{"schema":1,"error":{"code":"permission_denied","message":"..."}}` on stdout with the usual exit code. JSON mode prints exactly one document.
+**`micky list --json`** prints `{"schema":1,"mics":[MicInfo...]}`. **`micky test --json`** prints the `SessionRecord` as saved, plus `"dir"`; with `--no-save` nothing is kept and `dir` is null. The other error codes are `no_mics`, `mic_not_found`, `ambiguous_mic`, `usage`, `cancelled`, `audio`, `io`, `wav`, `json` and `other` (`MickyError::code`); a wrong command line counts as `usage`. With no `MIC`, `test` uses all real mics and `record` uses the default one. A failure under `--json` prints `{"schema":1,"error":{"code":"permission_denied","message":"..."}}` on stdout with the usual exit code. JSON mode prints exactly one document.
 
-Without the terminal app, `micky test` runs the same `EngineCore` test and prints the steps, countdown and text to read on stderr.
+Without the terminal app, `micky test` runs the same `EngineCore` test and prints the steps, countdown and text to read on stderr. Lines that change in place are shown only if stderr is a terminal. Pressing a stop key cancels the test (exit 1) and saves nothing.
 
-**`micky record`** builds a `TakeRequest`; with `--optimise` it uses `latest_tuning` for each mic, or neutral tuning with a tip to run `micky test` first. `--preset` without `--optimise` is a usage error. The default output is `<data_dir>/recordings/<id>/`. Existing files are never overwritten: add `-2`. On stderr it shows elapsed time and a level per mic.
+**`micky record`** builds a `TakeRequest`; with `--optimise` it uses `latest_tuning` for each mic, or neutral tuning with a tip to run `micky test` first. `--preset` without `--optimise` is a usage error. The default output is `<data_dir>/recordings/<id>/`. Existing files are never overwritten: add `-2`, the same number for both files of a mic. `TakeTrack::create` does this, so takes in the app are safe too. On stderr it shows elapsed time and a level per mic.
 
-**Stopping:** `--seconds`, or `Enter`, `q` or `Ctrl-C`. In a terminal, use crossterm raw mode and read keys, so `Ctrl-C` arrives as a key and files are finished properly; restore the terminal with a drop guard. If stdin is not a terminal, `--seconds` is required (exit 2 otherwise). If the process is killed, `WavStream`'s flush every second leaves playable files.
+**Stopping:** `--seconds`, or `Enter`, `q` or `Ctrl-C`. In a terminal, use crossterm raw mode and read keys, so `Ctrl-C` arrives as a key and files are finished properly; restore the terminal with a drop guard. SIGINT, SIGTERM and SIGHUP stop it in the same way (`signal-hook`, which crossterm brings along already); a second signal ends micky at once. `--seconds` counts recorded audio, not the time since the start. A take also ends when no audio arrived for 3 s, so losing every mic does not leave it hanging. Files are deleted again if no audio arrived at all, or if macOS sent only the zeros of a refused permission. If stdin is not a terminal, `--seconds` is required (exit 2 otherwise). If the process is killed, `WavStream`'s flush every second leaves playable files.
 
 Remove the hidden `capture` command, now covered by `record`. Keep `analyse` and `optimise` hidden for debugging.
 
-Files: `src/cli.rs`, `src/main.rs`, `tests/cli.rs`
+Files: `src/cli.rs`, `src/cli/{test,record,terminal}.rs`, `src/main.rs`, `src/take.rs`, `tests/cli.rs`
 
 - [ ] `tests/cli.rs` runs the real binary for `--help`, `list --json` and usage errors; it passes on CI with no mic
 - [ ] Handlers take a backend and writers, so `test --json` and `record` are tested with `FakeBackend`, including permission denied, no mic and an ambiguous name

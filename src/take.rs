@@ -15,7 +15,7 @@ pub struct TakeRequest {
     pub mics: Vec<(MicInfo, MicTuning)>,
     /// `None` saves the originals only.
     pub preset: Option<Preset>,
-    /// Created if needed. Files of the same name are replaced.
+    /// Created if needed. Files that are there already are never replaced: new ones get `-2`.
     pub dir: PathBuf,
 }
 
@@ -50,7 +50,15 @@ impl TakeTrack {
         let mut problems = Vec::new();
         let names = slugs(mics.iter().map(|m| m.name.as_str()));
         let tracks = mics.iter().zip(names).map(|(mic, name)| {
-            let original_path = request.dir.join(format!("{name}.wav"));
+            let paths = |name: &str| {
+                let path = |end| request.dir.join(format!("{name}{end}"));
+                [path(".wav"), path(".optimised.wav")]
+            };
+            let is_free = |name: &String| paths(name).iter().all(|p| !p.exists());
+            let numbered = (2..).map(|n| format!("{name}-{n}"));
+            let mut names = std::iter::once(name.clone()).chain(numbered);
+            let name = names.find(is_free).expect("numbers do not end");
+            let [original_path, optimised_path] = paths(&name);
             let mut track = TakeTrack {
                 original: Some(WavStream::create(&original_path, mic.sample_rate)?),
                 original_path,
@@ -62,7 +70,7 @@ impl TakeTrack {
             if let Some(preset) = request.preset {
                 let wanted = request.mics.iter().find(|(m, _)| m.id == mic.id);
                 let tuning = wanted.map(|(_, t)| t.clone()).unwrap_or_default();
-                let path = request.dir.join(format!("{name}.optimised.wav"));
+                let path = optimised_path;
                 match LiveOptimiser::new(mic.sample_rate, preset, &tuning, &path) {
                     Ok(optimiser) => {
                         track.optimiser = Some(optimiser);
@@ -109,6 +117,11 @@ impl TakeTrack {
         problems
     }
 
+    /// Saved so far.
+    pub fn secs(&self) -> f64 {
+        self.frames as f64 / f64::from(self.mic.sample_rate)
+    }
+
     pub fn is_open(&self) -> bool {
         self.original.is_some()
     }
@@ -116,7 +129,7 @@ impl TakeTrack {
     /// Call it after `close`.
     pub fn into_file(self, dropped_frames: u64, state: StreamState) -> TakeFile {
         TakeFile {
-            secs: self.frames as f64 / f64::from(self.mic.sample_rate),
+            secs: self.secs(),
             mic: self.mic,
             original: self.original_path,
             optimised: self.optimised_path,

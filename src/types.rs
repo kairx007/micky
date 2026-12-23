@@ -216,6 +216,19 @@ pub enum Preset {
     NoisyRoom,
 }
 
+impl SessionRecord {
+    /// The result in a few words.
+    pub fn verdict(&self) -> String {
+        let pick = self.suggestion.pick.as_ref();
+        let pick = self.mics.iter().find(|m| Some(&m.mic.id) == pick);
+        match pick {
+            _ if self.suggestion.close_call => "Too close to call".into(),
+            Some(pick) => format!("Best mic: {}", pick.mic.name),
+            None => "No suggestion".into(),
+        }
+    }
+}
+
 impl Preset {
     pub const ALL: [Preset; 3] = [Preset::Natural, Preset::ClearVoice, Preset::NoisyRoom];
 

@@ -292,7 +292,7 @@ pub fn draw(app: &App, frame: &mut Frame, area: Rect) {
     };
     let mics = ranked(session);
     let cursor = app.compare_cursor.min(mics.len().saturating_sub(1));
-    let top = summary(session, &mics, area.width);
+    let top = summary(session, area.width);
     let measures: Vec<&Measure> = MEASURES
         .iter()
         .filter(|m| m.name != "Dropped audio" || mics.iter().any(|m| m.metrics.dropped_frames > 0))
@@ -320,16 +320,10 @@ pub fn draw(app: &App, frame: &mut Frame, area: Rect) {
 }
 
 /// The verdict and exactly the reason that was saved with it.
-fn summary(session: &SessionRecord, mics: &[&MicResult], width: u16) -> Vec<Line<'static>> {
-    let suggestion = &session.suggestion;
-    let name = |mic: &&&MicResult| suggestion.pick.as_ref() == Some(&mic.mic.id);
-    let verdict = match mics.iter().find(name) {
-        _ if suggestion.close_call => "Too close to call".into(),
-        Some(pick) => format!("Best mic: {}", pick.mic.name),
-        None => "No suggestion".into(),
-    };
-    let mut lines = vec![Line::styled(clip(&verdict, width.into()), theme::TITLE)];
-    lines.extend(wrap(&suggestion.reason, width));
+fn summary(session: &SessionRecord, width: u16) -> Vec<Line<'static>> {
+    let verdict = clip(&session.verdict(), width.into());
+    let mut lines = vec![Line::styled(verdict, theme::TITLE)];
+    lines.extend(wrap(&session.suggestion.reason, width));
     lines
 }
 

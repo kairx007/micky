@@ -154,7 +154,7 @@ pub fn diagnose_zeros(status: PermissionStatus, transport: Transport, other_real
 ```
 In order: virtual gives `VirtualIdle`; another real mic with signal gives `MutedOrHardware` (permission covers all mics); status `Authorized` gives `MutedOrHardware`; anything else gives `PermissionDenied`. The permission message names System Settings > Privacy & Security > Microphone, says to enable the terminal app (or the app that started herdr) and then restart it. The hardware message mentions a mute switch and a closed laptop lid.
 
-Add a hidden command for testing: `micky capture [MIC]... --seconds 5 --out DIR`. In this issue it takes one mic and prints status, frames, dropped, RMS and any zero diagnosis.
+Add a hidden command for testing (replaced by `micky record` in Phase 6): `micky capture [MIC]... --seconds 5 --out DIR`. In this issue it takes one mic and prints status, frames, dropped, RMS and any zero diagnosis.
 
 Files: `src/capture/{mod,ring}.rs`, `src/devices/mod.rs`, `src/permission.rs`, `src/cli.rs`
 

@@ -386,6 +386,12 @@ impl EngineCore {
         events
     }
 
+    /// How much of a running take is saved, from the mic that is furthest along.
+    pub fn take_secs(&self) -> f64 {
+        let files = self.monitor.iter().flat_map(|m| &m.take);
+        files.map(TakeTrack::secs).fold(0.0, f64::max)
+    }
+
     fn start_test(&mut self, mics: &[MicInfo], preset: Preset) -> Vec<EngineEvent> {
         let mut events = self.close();
         for event in self.open(mics) {
@@ -1036,10 +1042,11 @@ mod tests {
 
     #[test]
     fn a_failing_optimiser_never_costs_the_original() {
-        // At the start: a directory is in the way of one file.
+        // At the start: one file leads to a folder that is not there.
         let (fake, mics, mut core) = two();
         let dir = TempDir::new();
-        std::fs::create_dir(dir.path().join("mic-a.optimised.wav")).unwrap();
+        let link = dir.path().join("mic-a.optimised.wav");
+        std::os::unix::fs::symlink(dir.path().join("missing/file.wav"), link).unwrap();
         let request = TakeRequest {
             mics: mics
                 .into_iter()

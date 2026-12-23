@@ -146,7 +146,7 @@ Files are `<slug>.wav` (mic's own rate) and `<slug>.optimised.wav` (48 kHz), bot
 
 A take opens its mics itself, instead of any being monitored, and closes them at the end. `Stop`, `Quit`, a new `Monitor` and dropping the engine finish a running take first, so its files are always complete. A lost mic closes its files and keeps what was captured; the other mics go on.
 
-Extend the hidden command for listening tests: `micky capture ... --out DIR --optimise [--preset natural|clear-voice|noisy-room]` records a real take with neutral tuning and reports when a mic falls silent. `micky optimise IN.wav OUT.wav --preset P [--silence ROOM.wav]` tries presets on one existing recording; with a recording of the silent room it fits the settings to the mic, as the guided test will.
+Extend the hidden command for listening tests (now `micky record --optimise`): `micky capture ... --out DIR --optimise [--preset natural|clear-voice|noisy-room]` records a real take with neutral tuning and reports when a mic falls silent. `micky optimise IN.wav OUT.wav --preset P [--silence ROOM.wav]` tries presets on one existing recording; with a recording of the silent room it fits the settings to the mic, as the guided test will.
 
 Files: `src/optimiser/live.rs`, `src/take.rs`, `src/engine.rs`, `src/cli.rs`
 
@@ -158,7 +158,7 @@ Files: `src/optimiser/live.rs`, `src/take.rs`, `src/engine.rs`, `src/cli.rs`
 
 ## How to test
 - `cargo test optimiser` and `cargo test loudness`. Use `cargo test --release` if the noise-removal tests are slow in debug.
-- By hand: record once with `micky capture`, run `micky optimise` with each preset, and compare in QuickTime. Listen for thin or watery voice, pumping between words and lost word endings.
+- By hand: record once with `micky record`, run `micky optimise` with each preset, and compare in QuickTime. Listen for thin or watery voice, pumping between words and lost word endings.
 
 ## Done when
 All four issues are closed, CI is green, both files come out of a live take from each real mic, and the user has approved the presets by ear.

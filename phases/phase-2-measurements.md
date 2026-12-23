@@ -159,7 +159,7 @@ Files: `src/analysis/score.rs`, `src/cli.rs`
 
 ## How to test
 - `cargo test analysis` and `cargo test dsp`. No hardware needed.
-- By hand: record 5 s of silence and 10 s of speech with `micky capture`, then `micky analyse`. Moving away from the mic should lower the SNR.
+- By hand: record 5 s of silence and 10 s of speech with `micky record` (`micky capture` until Phase 6), then `micky analyse`. Moving away from the mic should lower the SNR.
 
 ## Done when
 All four issues are closed, CI is green, and readings from both real mics look sensible: the quieter one by ear has the lower noise figure, and no value is NaN or infinite.
