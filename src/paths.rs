@@ -1,5 +1,6 @@
 //! Where micky keeps its files.
 
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::PathBuf;
 
@@ -9,6 +10,40 @@ use crate::error::{MickyError, Result};
 /// Only names the directory; it may not exist yet.
 pub fn data_dir() -> Result<PathBuf> {
     resolve(std::env::var_os("MICKY_DATA_DIR"), std::env::var_os("HOME"))
+}
+
+/// A file name stem for each mic name, in order: lower case, with runs of anything but letters and
+/// digits turned into one `-`. Equal ones get `-2`, `-3` and so on.
+pub fn slugs<'a>(names: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut taken = HashSet::new();
+    names
+        .into_iter()
+        .map(|name| {
+            let base = slug(name);
+            let mut candidate = base.clone();
+            let mut n = 2;
+            while !taken.insert(candidate.clone()) {
+                candidate = format!("{base}-{n}");
+                n += 1;
+            }
+            candidate
+        })
+        .collect()
+}
+
+fn slug(name: &str) -> String {
+    // macOS allows 255 bytes per file name; a letter takes at most 4.
+    const MAX_CHARS: usize = 50;
+    let lower = name.to_lowercase();
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    let short: String = words.join("-").chars().take(MAX_CHARS).collect();
+    match short.trim_end_matches('-') {
+        "" => "mic".into(),
+        s => s.into(),
+    }
 }
 
 /// Empty variables count as unset, so nothing lands in the current directory by accident.
@@ -29,6 +64,24 @@ mod tests {
 
     fn os(s: &str) -> Option<OsString> {
         Some(s.into())
+    }
+
+    #[test]
+    fn slugs_are_plain_file_names() {
+        let one = |name| slugs([name]).remove(0);
+        assert_eq!(one("USB2.0 Device"), "usb2-0-device");
+        assert_eq!(one("  Büro / Mikrofon!"), "büro-mikrofon");
+        assert_eq!(one("../../etc"), "etc");
+        assert_eq!(one("..."), "mic");
+        assert!(one(&"x y".repeat(200)).len() <= 50);
+    }
+
+    #[test]
+    fn equal_slugs_are_numbered() {
+        assert_eq!(
+            slugs(["USB Mic", "usb-mic", "Other", "USB Mic 2", "USB Mic"]),
+            ["usb-mic", "usb-mic-2", "other", "usb-mic-2-2", "usb-mic-3"]
+        );
     }
 
     #[test]
